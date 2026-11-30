@@ -1,0 +1,194 @@
+"""OS-specific pieces of JailSpy: app folders, Roblox process control, client launch.
+
+Everything that differs between Linux and Windows lives here, so tracker.py stays portable.
+The Windows branches are written from documentation and covered by unit tests on sample
+output, but they have not been run on a real Windows machine yet.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+IS_WINDOWS = sys.platform == "win32"
+LAUNCHER = "Windows.bat" if IS_WINDOWS else "./Linux.sh"
+
+LINUX_CLIENT_NAMES = frozenset({"sober", "robloxplayerbeta", "robloxplayer", "roblox"})
+WINDOWS_CLIENT_NAMES = frozenset({"robloxplayerbeta.exe"})
+WINDOWS_START_GRACE_SECONDS = 45.0
+WINDOWS_POLL_INTERVAL_SECONDS = 2.0
+
+
+def app_dirs(system: str | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> tuple[Path, Path]:
+    """Return (data_dir, config_dir). Both are the same folder on Windows."""
+    system = system or sys.platform
+    env = os.environ if env is None else env
+    home = home or Path.home()
+    if system == "win32":
+        base = Path(env.get("APPDATA") or home / "AppData" / "Roaming") / "JailSpy"
+        return base, base
+    return home / ".local" / "share" / "jailspy", home / ".config" / "jailspy"
+
+
+def restrict_permissions(path: Path) -> None:
+    """Make a secrets file private. On Windows the user profile ACL already limits access."""
+    if not IS_WINDOWS:
+        path.chmod(0o600)
+
+
+def write_private(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    restrict_permissions(temporary)
+    temporary.replace(path)
+
+
+def parse_ps(output: str, own_pid: int = -1) -> list[tuple[int, str]]:
+    """Parse `ps -eo pid=,comm=` output into (pid, name) rows for Roblox clients."""
+    rows: list[tuple[int, str]] = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].casefold() in LINUX_CLIENT_NAMES:
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid != own_pid:
+                rows.append((pid, parts[1]))
+    return rows
+
+
+def parse_tasklist(output: str, own_pid: int = -1) -> list[tuple[int, str]]:
+    """Parse `tasklist /FO CSV /NH` output into (pid, name) rows for Roblox clients."""
+    rows: list[tuple[int, str]] = []
+    for record in csv.reader(io.StringIO(output)):
+        if len(record) >= 2 and record[0].casefold() in WINDOWS_CLIENT_NAMES:
+            try:
+                pid = int(record[1])
+            except ValueError:
+                continue
+            if pid != own_pid:
+                rows.append((pid, record[0]))
+    return rows
+
+
+def _run_quiet(command: list[str]) -> str:
+    kwargs: dict[str, Any] = {}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout
+
+
+def list_roblox_processes() -> list[tuple[int, str]]:
+    if IS_WINDOWS:
+        return parse_tasklist(_run_quiet(["tasklist", "/FO", "CSV", "/NH"]), os.getpid())
+    return parse_ps(_run_quiet(["ps", "-eo", "pid=,comm="]), os.getpid())
+
+
+def roblox_client_running() -> bool:
+    return bool(list_roblox_processes())
+
+
+def close_roblox_clients() -> int:
+    """Ask running Roblox clients to exit, then force-kill the ones that stay. Returns how many were found."""
+    processes = list_roblox_processes()
+    if IS_WINDOWS:
+        for pid, _ in processes:
+            _run_quiet(["taskkill", "/F", "/PID", str(pid)])
+        return len(processes)
+    for pid, _ in processes:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and list_roblox_processes():
+        time.sleep(0.1)
+    for pid, _ in list_roblox_processes():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(processes)
+
+
+class WindowsClientWatcher:
+    """Popen-like handle for Windows.
+
+    os.startfile() returns no process, and the Roblox launcher exits right after it hands
+    over to RobloxPlayerBeta.exe. So the handle watches for the game process instead:
+    poll() is None while the client is starting or running, and an exit code once it is
+    gone (or never appeared within the start grace period).
+    """
+
+    def __init__(self, lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes, clock: Callable[[], float] = time.monotonic):
+        self._lister = lister
+        self._clock = clock
+        self._started = clock()
+        self._last_check = float("-inf")
+        self._seen = False
+        self._returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self._returncode is not None:
+            return self._returncode
+        now = self._clock()
+        if now - self._last_check < WINDOWS_POLL_INTERVAL_SECONDS:
+            return None
+        self._last_check = now
+        if self._lister():
+            self._seen = True
+            return None
+        if self._seen:
+            self._returncode = 0
+        elif now - self._started > WINDOWS_START_GRACE_SECONDS:
+            self._returncode = 1
+        return self._returncode
+
+    def terminate(self) -> None:
+        close_roblox_clients()
+        self._returncode = 0 if self._returncode is None else self._returncode
+
+
+def sober_available() -> bool:
+    if IS_WINDOWS or not shutil.which("flatpak"):
+        return False
+    return subprocess.run(["flatpak", "info", "org.vinegarhq.Sober"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+
+
+def launch_client(uri: str, require_sober: bool = False) -> Any:
+    """Close running clients and open a roblox:// link. Returns an object with poll() and terminate().
+
+    Linux: Sober through flatpak (required for auto-join), or xdg-open for a manual join.
+    Windows: the registered roblox:// protocol handler (official client or Bloxstrap).
+    """
+    if IS_WINDOWS:
+        close_roblox_clients()
+        try:
+            os.startfile(uri)  # type: ignore[attr-defined]  # Windows only
+        except OSError as exc:
+            raise RuntimeError("no_roblox_handler") from exc
+        return WindowsClientWatcher()
+    if sober_available():
+        command = ["flatpak", "run", "org.vinegarhq.Sober", uri]
+    elif require_sober:
+        raise RuntimeError("sober_missing")
+    else:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise RuntimeError("no_opener")
+        command = [opener, uri]
+    close_roblox_clients()
+    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -4,85 +4,77 @@ sys.path.insert(0, '.')
 import tracker
 
 
-def test_normalize_feed_and_join_uri():
-    rows = tracker.normalize_feed([{
-        'name': 'Museum', 'marker_name': 'Museum', 'status': 1,
-        'duration': 95, 'server': {'job_id': 'abc/123', 'players': [1, 2]},
-    }])
+def server(job, robberies, crim=None, police=None, ts='2026-11-22T12:34:56Z', sid=None):
+    info = {'JobID': job}
+    if crim is not None:
+        info['CrimCount'] = crim
+    if police is not None:
+        info['PoliceCount'] = police
+    return {
+        '_id': sid or 'id-' + job, 'lastUpdated': ts, 'ServerInfo': info,
+        'RobberyData': {rid: {'Descs': {'Status': status}} for rid, status in robberies.items()},
+    }
+
+
+def test_join_uri_is_escaped():
+    rows = tracker.normalize_muffin_feed([server('abc/123', {'3': 'Open'}, 1, 1)])
     assert len(rows) == 1
     assert rows[0].status == 'Open'
-    assert rows[0].timer == '01:35'
     assert rows[0].players == '2'
     assert rows[0].join_uri.endswith('gameInstanceId=abc%2F123')
 
 
-def test_nested_feed_and_region():
-    rows = tracker.normalize_feed({'robberies': [{
-        'marker_name': 'Bank', 'status': 2, 'server': {'job_id': 'job'},
-        'region_data': {'city': 'Berlin', 'regionName': 'BE', 'country': 'DE'},
-    }, {
-        'marker_name': 'Closed', 'status': 3, 'server': {'job_id': 'closed'},
-        'region_data': {'city': 'Paris'},
-    }]})
-    assert len(rows) == 1
-    assert rows[0].name == 'Bank'
-    assert rows[0].location == 'Berlin, BE, DE'
-    assert rows[0].timer == '—'
+def test_closed_robberies_and_servers_without_job_are_skipped():
+    data = {'servers': [
+        server('job', {'1': 'Open', '3': 'Closed'}),
+        {'_id': 'x', 'ServerInfo': {}, 'RobberyData': {'1': {'Descs': {'Status': 'Open'}}}},
+    ]}
+    rows = tracker.normalize_muffin_feed(data)
+    assert [(r.name, r.job_id) for r in rows] == [('Rising Bank', 'job')]
 
 
 def test_latest_server_is_selected_for_auto_join():
-    rows = tracker.normalize_feed([
-        {'marker_name': 'Bank', 'name': 'Bank', 'status': 1, 'timestamp': '2026-11-20T10:00:00Z', 'server': {'job_id': 'old'}},
-        {'marker_name': 'Bank', 'name': 'Bank', 'status': 2, 'timestamp': '2026-11-20T10:01:00Z', 'server': {'job_id': 'new'}},
+    rows = tracker.normalize_muffin_feed([
+        server('old', {'1': 'Open'}, ts='2026-11-20T10:00:00Z'),
+        server('new', {'1': 'In Robbery'}, ts='2026-11-20T10:01:00Z'),
     ])
-    assert tracker.latest_for_marker(rows, 'Bank').job_id == 'new'
+    assert tracker.latest_for_marker(rows, 'Rising Bank').job_id == 'new'
     assert tracker.latest_for_marker(rows, 'Museum') is None
 
 
 def test_server_columns_and_full_rules():
-    rows = tracker.normalize_feed([{
-        'name': 'Museum', 'marker_name': 'Museum', 'status': 'open',
-        'timestamp': '2026-11-22T12:34:56Z',
-        'server': {
-            'job_id': 'full', 'player_count': 22,
-            'teams': {'criminals': 16, 'cops': 3},
-            'region': {'regionName': 'EU'},
-        },
-    }, {
-        'name': 'Bank', 'marker_name': 'Bank', 'status': 1,
-        'timestamp': '2026-11-22T12:35:00Z',
-        'server': {'job_id': 'open', 'player_count': 4, 'criminal_count': 3, 'cop_count': 1},
-    }])
+    rows = tracker.normalize_muffin_feed([
+        server('full', {'3': 'Open'}, 16, 3),
+        server('open', {'1': 'Open'}, 3, 1, ts='2026-11-22T12:35:00Z'),
+    ])
     assert rows[0].opening_time == '12:34:56'
-    assert rows[0].total_players == 22
+    assert rows[0].total_players == 19
     assert rows[0].criminals == 16
     assert rows[0].cops == 3
-    assert rows[0].region == 'EU'
     assert rows[0].server_full is True
     assert rows[1].server_full is False
 
 
 def test_join_filters_and_translations():
-    rows = tracker.normalize_feed([
-        {'marker_name': 'Bank', 'status': 1, 'timestamp': '2026-11-22T12:00:00Z', 'server': {'job_id': 'full', 'player_count': 20, 'criminal_count': 4, 'cop_count': 0}},
-        {'marker_name': 'Bank', 'status': 2, 'timestamp': '2026-11-22T12:01:00Z', 'server': {'job_id': 'ready', 'player_count': 5, 'criminal_count': 4, 'cop_count': 1}},
+    rows = tracker.normalize_muffin_feed([
+        server('full', {'1': 'Open'}, 16, 0, ts='2026-11-22T12:00:00Z'),
+        server('ready', {'1': 'In Robbery'}, 4, 1, ts='2026-11-22T12:01:00Z'),
     ])
     filters = tracker.JoinFilters(skip_full=True, only_open=True)
-    assert tracker.latest_for_marker(rows, 'Bank', filters) is None
+    assert tracker.latest_for_marker(rows, 'Rising Bank', filters) is None
     filters.only_open = False
-    assert tracker.latest_for_marker(rows, 'Bank', filters).job_id == 'ready'
+    assert tracker.latest_for_marker(rows, 'Rising Bank', filters).job_id == 'ready'
     assert tracker.Translator('en')('status_active') == 'Active'
     assert tracker.Translator('ru')('status_active') == 'Активно'
 
 
 def test_iso_timestamps_are_sorted_chronologically():
-    rows = tracker.normalize_feed([
-        {'marker_name': 'Bank', 'status': 1, 'timestamp': '2026-11-22T10:00:00Z', 'server': {'job_id': 'old'}},
-        {'marker_name': 'Bank', 'status': 1, 'timestamp': '2026-11-22T11:00:00+01:00', 'server': {'job_id': 'same'}},
-        {'marker_name': 'Bank', 'status': 1, 'timestamp': '2026-11-22T10:01:00Z', 'server': {'job_id': 'new'}},
+    rows = tracker.normalize_muffin_feed([
+        server('old', {'1': 'Open'}, ts='2026-11-22T10:00:00Z'),
+        server('same', {'1': 'Open'}, ts='2026-11-22T11:00:00+01:00'),
+        server('new', {'1': 'Open'}, ts='2026-11-22T10:01:00Z'),
     ])
-    assert tracker.latest_for_marker(rows, 'Bank').job_id == 'new'
-
+    assert tracker.latest_for_marker(rows, 'Rising Bank').job_id == 'new'
 
 
 def test_russian_layout_maps_to_hotkeys():
@@ -102,7 +94,7 @@ def test_russian_layout_maps_to_hotkeys():
 def test_latest_for_marker_skips_last_job():
     import tracker
     def row(job, ts):
-        return tracker.Robbery("n", "m", "Open", 1, "", job, "", "", 10, 1, 1, "", False, ts, {})
+        return tracker.Robbery("n", "m", "Open", 1, "", job, "", 10, 1, 1, "", False, ts, {})
     rows = [row("a", "2026-01-01T00:00:02Z"), row("b", "2026-01-01T00:00:01Z")]
     assert tracker.latest_for_marker(rows, "m").job_id == "a"
     assert tracker.latest_for_marker(rows, "m", exclude_job="a").job_id == "b"
@@ -140,4 +132,52 @@ def test_english_ui_has_no_cyrillic():
         if key in ("russian", "choose_language", "wizard_title"):
             continue
         assert not re.search("[А-Яа-я]", t(key) if "{" not in tracker.TRANSLATIONS["en"][key] else tracker.TRANSLATIONS["en"][key]), key
-    assert tracker._status(1)[0] == "Open"
+    assert tracker._muffin_status("Open!")[0] == "Open"
+
+
+def test_app_dirs_per_platform():
+    from pathlib import Path
+    import jailspy_platform as plat
+    data, config = plat.app_dirs("linux", {}, Path("/home/u"))
+    assert data == Path("/home/u/.local/share/jailspy") and config == Path("/home/u/.config/jailspy")
+    data, config = plat.app_dirs("win32", {"APPDATA": "/appdata"}, Path("/home/u"))
+    assert data == config == Path("/appdata/JailSpy")
+    data, _ = plat.app_dirs("win32", {}, Path("/home/u"))
+    assert data == Path("/home/u/AppData/Roaming/JailSpy")
+
+
+def test_parse_ps_and_tasklist():
+    import jailspy_platform as plat
+    ps = "  100 sober\n  200 bash\n  300 RobloxPlayerBeta\n  400 sober\n"
+    assert plat.parse_ps(ps, own_pid=400) == [(100, "sober"), (300, "RobloxPlayerBeta")]
+    tasklist = '"System Idle Process","0","Services","0","8 K"\n"RobloxPlayerBeta.exe","4242","Console","1","300,000 K"\n"chrome.exe","7","Console","1","1 K"\n'
+    assert plat.parse_tasklist(tasklist) == [(4242, "RobloxPlayerBeta.exe")]
+    assert plat.parse_tasklist("INFO: No tasks are running which match the specified criteria.\n") == []
+
+
+def test_windows_watcher_follows_client_lifecycle():
+    import jailspy_platform as plat
+    now = [0.0]
+    procs: list = []
+    watcher = plat.WindowsClientWatcher(lambda: list(procs), lambda: now[0])
+    assert watcher.poll() is None                 # starting
+    now[0] = 10; procs.append((1, "RobloxPlayerBeta.exe"))
+    assert watcher.poll() is None                 # running
+    now[0] = 20; procs.clear()
+    assert watcher.poll() == 0                    # closed
+    now[0] = 30; procs.append((2, "x"))
+    assert watcher.poll() == 0                    # stays finished
+
+
+def test_windows_watcher_gives_up_if_client_never_appears():
+    import jailspy_platform as plat
+    now = [0.0]
+    watcher = plat.WindowsClientWatcher(lambda: [], lambda: now[0])
+    assert watcher.poll() is None
+    now[0] = plat.WINDOWS_START_GRACE_SECONDS + 5
+    assert watcher.poll() == 1
+
+
+def test_launcher_name_in_messages():
+    import jailspy_platform as plat
+    assert plat.LAUNCHER in tracker.Translator("en")("login_required")

@@ -5,28 +5,32 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import curses
 import json
 import locale
 import logging
 import os
 import re
-import select
-import shutil
-import signal
 import subprocess
 import sys
 import textwrap
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode
 
-LOG_PATH = Path.home() / ".local" / "share" / "jailspy" / "jailspy.log"
+import jailspy_platform as plat
+
+try:
+    import curses
+except ImportError:  # Windows without the windows-curses package
+    curses = None  # type: ignore[assignment]
+
+DATA_DIR, CONFIG_DIR = plat.app_dirs()
+LOG_PATH = DATA_DIR / "jailspy.log"
 log = logging.getLogger("jailspy")
 
 
@@ -38,21 +42,17 @@ def setup_logging() -> None:
     log.setLevel(logging.INFO)
 
 
-SITE_URL = "https://jailbreakchangelogs.com/robberies"
-__version__ = "0.2.3"
+__version__ = "0.3.1b"
 ROBLOX_PLACE_ID = "606849621"
 MUFFIN_API = "https://api.muffinhook.site"
-MUFFIN_TOKEN_PATH = Path.home() / ".local" / "share" / "jailspy" / "muffinhook-token"
+MUFFIN_TOKEN_PATH = DATA_DIR / "muffinhook-token"
 MUFFIN_POLL_SECONDS = 5.0
 MUFFIN_ROBBERIES = {
     "1": "Rising Bank", "2": "Jewelry Store", "3": "Museum", "4": "Power Plant",
     "5": "Passenger Train", "6": "Cargo Train", "7": "Cargo Ship", "8": "Cargo Plane",
     "12": "Bank Truck", "14": "Tomb", "15": "Casino", "16": "Mansion", "17": "Oil Rig",
 }
-CONFIG_PATH = Path.home() / ".config" / "jailspy" / "config.json"
-DEFAULT_STATE = Path.home() / ".local" / "share" / "jailspy" / "storage-state.json"
-REFRESH_SECONDS = 1.0
-FEED_REFRESH_SECONDS = 60.0  # reload the page only if no WebSocket frame arrived for this long
+CONFIG_PATH = CONFIG_DIR / "config.json"
 INPUT_POLL_SECONDS = 0.02
 RENDER_INTERVAL_SECONDS = 0.5
 CLIENT_CHECK_SECONDS = 2.0
@@ -62,7 +62,6 @@ DEFAULT_PITY_DELAY = 210.0
 DEFAULT_MAX_PLAYERS = 25
 SERVER_ID_WIDTH = 36
 RESTART_EXIT_CODE = 75
-PROVIDERS = ("jailbreakchangelogs", "muffinhook")
 
 # Physical-key mapping so hotkeys work on the Russian (ЙЦУКЕН) layout.
 RU_TO_EN = dict(zip("йцукенгшщзхъфывапролджэячсмитьбю.", "qwertyuiop[]asdfghjkl;'zxcvbnm,./"))
@@ -95,7 +94,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "total": "Всего",
         "criminals": "Крим",
         "cops": "Копы",
-        "region": "Регион",
         "full": "Полон",
         "yes": "Да",
         "no": "Нет",
@@ -140,6 +138,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "no_server_id": "У записи нет server ID",
         "sober_missing": "Sober не найден: установите org.vinegarhq.Sober для автоподключения",
         "no_opener": "Не найден flatpak или xdg-open",
+        "no_roblox_handler": "Не удалось открыть ссылку roblox://. Установите и запустите Roblox хотя бы раз",
+        "curses_missing": "Не найден модуль curses. Запустите Windows.bat, он установит windows-curses",
         "roblox_running": "запущен",
         "roblox_closed": "закрыт",
         "launches": "Запусков",
@@ -157,30 +157,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "choose_language": "Выберите язык / Choose language",
         "russian": "Русский",
         "english": "English",
-        "choose_provider": "Выберите источник данных",
-        "provider_only": "Jailbreak Changelogs (WebSocket)",
-        "provider_muffin": "MuffinHook (muffinhook.site)",
         "settings": "настройки",
-        "source": "Источник",
         "token": "Токен",
         "change_token": "Сменить токен",
         "token_keep": "Пустой ввод + Enter оставит текущий токен.",
         "ok": "ОК",
         "back": "назад",
         "edit_value": "изменить",
-        "ws_data_error": "ошибка данных WebSocket",
         "restart_note": "Источник или токен изменён, перезапускаю…",
         "muffin_howto": "1. Войдите через Discord на https://www.muffinhook.site в своём браузере.\n2. Откройте DevTools (F12) → Application/Storage → Local Storage → https://www.muffinhook.site.\n3. Скопируйте значение ключа muffin_auth_token.",
-        "muffin_unauthorized": "MuffinHook отклонил токен (401). Запустите ./run.sh --setup и вставьте новый.",
+        "muffin_unauthorized": "MuffinHook отклонил токен (401). Запустите {launcher} --setup и вставьте новый.",
         "auth_title": "Авторизация",
         "auth_success": "Сессия сохранена.",
-        "auth_howto": "1. Войдите на {url} в своём браузере.\n2. Откройте DevTools (F12) → Application/Storage → Cookies → jailbreakchangelogs.com.\n3. Скопируйте значение cookie jbcl_token.",
         "auth_paste": "Вставьте токен (ввод скрыт), Enter — отмена: ",
         "auth_invalid": "Токен пустой или содержит пробелы, ничего не сохранено.",
         "auth_migrated": "Найдена сохранённая сессия, использую её.",
         "setup_done": "Настройка завершена. Запускаю dashboard…",
         "browser_unknown": "браузер по умолчанию",
-        "login_required": "Сайт требует вход. Запустите настройку: ./run.sh --setup",
+        "login_required": "Нужен токен MuffinHook. Запустите настройку: {launcher} --setup",
         "enter_value": "Введите значение",
         "seconds": "сек",
         "invalid_number": "Некорректное число",
@@ -204,7 +198,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "total": "Total",
         "criminals": "Crim",
         "cops": "Cops",
-        "region": "Region",
         "full": "Full",
         "yes": "Yes",
         "no": "No",
@@ -249,6 +242,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "no_server_id": "The record has no server ID",
         "sober_missing": "Sober not found: install org.vinegarhq.Sober for auto-join",
         "no_opener": "Neither flatpak nor xdg-open was found",
+        "no_roblox_handler": "Could not open the roblox:// link. Install and start Roblox at least once",
+        "curses_missing": "The curses module is missing. Run Windows.bat, it installs windows-curses",
         "roblox_running": "running",
         "roblox_closed": "closed",
         "launches": "Launches",
@@ -266,30 +261,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "choose_language": "Choose language / Выберите язык",
         "russian": "Русский",
         "english": "English",
-        "choose_provider": "Choose data source",
-        "provider_only": "Jailbreak Changelogs (WebSocket)",
-        "provider_muffin": "MuffinHook (muffinhook.site)",
         "settings": "settings",
-        "source": "Source",
         "token": "Token",
         "change_token": "Change token",
         "token_keep": "Empty input + Enter keeps the current token.",
         "ok": "OK",
         "back": "back",
         "edit_value": "edit",
-        "ws_data_error": "WebSocket data error",
         "restart_note": "Source or token changed, restarting…",
         "muffin_howto": "1. Sign in with Discord at https://www.muffinhook.site in your own browser.\n2. Open DevTools (F12) → Application/Storage → Local Storage → https://www.muffinhook.site.\n3. Copy the value of the muffin_auth_token key.",
-        "muffin_unauthorized": "MuffinHook rejected the token (401). Run ./run.sh --setup and paste a new one.",
+        "muffin_unauthorized": "MuffinHook rejected the token (401). Run {launcher} --setup and paste a new one.",
         "auth_title": "Authentication",
         "auth_success": "Session saved.",
-        "auth_howto": "1. Sign in at {url} in your own browser.\n2. Open DevTools (F12) → Application/Storage → Cookies → jailbreakchangelogs.com.\n3. Copy the value of the jbcl_token cookie.",
         "auth_paste": "Paste the token (input hidden), Enter to cancel: ",
         "auth_invalid": "Token is empty or contains spaces, nothing saved.",
         "auth_migrated": "Found a saved session, using it.",
         "setup_done": "Setup complete. Starting dashboard…",
         "browser_unknown": "default browser",
-        "login_required": "The site requires sign-in. Run setup: ./run.sh --setup",
+        "login_required": "A MuffinHook token is required. Run setup: {launcher} --setup",
         "enter_value": "Enter value",
         "seconds": "sec",
         "invalid_number": "Invalid number",
@@ -303,6 +292,7 @@ class Translator:
 
     def __call__(self, key: str, **values: Any) -> str:
         text = TRANSLATIONS[self.language].get(key, TRANSLATIONS["en"].get(key, key))
+        text = text.replace("{launcher}", plat.LAUNCHER)
         return text.format(**values) if values else text
 
 
@@ -314,7 +304,6 @@ class Robbery:
     status_code: int
     opening_time: str
     job_id: str
-    server_time: str
     players: str
     total_players: int | None
     criminals: int | None
@@ -328,15 +317,6 @@ class Robbery:
     @property
     def joinable(self) -> bool:
         return bool(self.job_id)
-
-    @property
-    def timer(self) -> str:
-        """Backward-compatible duration view for callers of the old feed model."""
-        return _format_timer(self.raw)
-
-    @property
-    def location(self) -> str:
-        return self.region
 
     @property
     def join_uri(self) -> str | None:
@@ -388,14 +368,6 @@ class AutoJoin:
         self.retry_at = 0.0
 
 
-def _first(obj: dict[str, Any], *keys: str, default: Any = "") -> Any:
-    for key in keys:
-        value = obj.get(key)
-        if value not in (None, ""):
-            return value
-    return default
-
-
 def _number(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -404,33 +376,6 @@ def _number(value: Any) -> int | None:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
-
-
-def _nested_number(objects: list[Any], keys: tuple[str, ...]) -> int | None:
-    for obj in objects:
-        if isinstance(obj, dict):
-            value = _first(obj, *keys, default=None)
-            parsed = _number(value)
-            if parsed is not None:
-                return parsed
-    return None
-
-
-def _status(value: Any) -> tuple[str, int]:
-    if isinstance(value, str):
-        if value.strip().isdigit():
-            value = int(value.strip())
-        else:
-            lowered = value.casefold()
-            if lowered in {"open", "ready"}:
-                value = 1
-            elif lowered in {"active", "started", "ongoing"}:
-                value = 2
-            elif lowered in {"closed", "complete", "completed", "finished"}:
-                value = 3
-    code = int(value) if isinstance(value, (int, float)) else 0
-    labels = {1: "Open", 2: "Active", 3: "Completed"}
-    return labels.get(code, "Unknown"), code
 
 
 def _localized_status(status_code: int, t: Translator) -> str:
@@ -453,18 +398,6 @@ def _timestamp_sort_key(value: str) -> tuple[int, Any]:
         return (2, parsed.timestamp())
     except ValueError:
         return (1, value)
-
-
-def _format_timer(raw: dict[str, Any]) -> str:
-    for key in ("duration", "timer", "elapsed", "time_left", "remaining"):
-        value = raw.get(key)
-        if value not in (None, ""):
-            if isinstance(value, (int, float)):
-                seconds = max(0, int(value))
-                return f"{seconds // 60:02d}:{seconds % 60:02d}"
-            return str(value)
-    value = raw.get("server_time")
-    return str(value) if value not in (None, "") else "—"
 
 
 def _format_opening_time(value: Any) -> str:
@@ -490,22 +423,6 @@ def _format_opening_time(value: Any) -> str:
         return "—"
 
 
-def _region(item: dict[str, Any], server: dict[str, Any]) -> str:
-    data = item.get("region_data")
-    if not isinstance(data, dict):
-        data = server.get("region") if isinstance(server.get("region"), dict) else {}
-    if isinstance(data, dict):
-        parts = [
-            _first(data, "city"),
-            _first(data, "regionName", "region"),
-            _first(data, "country", "country_code", "countryCode"),
-        ]
-        value = ", ".join(str(part) for part in parts if part)
-        if value:
-            return value
-    return str(_first(item, "region", "region_name", "country_code", default=_first(server, "region_name", "country_code", default="—")) or "—")
-
-
 def _is_server_full(criminals: int | None, cops: int | None) -> bool:
     if criminals is None or cops is None:
         return False
@@ -513,71 +430,6 @@ def _is_server_full(criminals: int | None, cops: int | None) -> bool:
     # The global criminal cap is 18.
     maximum_criminals = min(18, 4 * (cops + 1))
     return criminals >= maximum_criminals
-
-
-def normalize_feed(items: Any) -> list[Robbery]:
-    if isinstance(items, dict):
-        for key in ("robberies", "items", "data", "results"):
-            if isinstance(items.get(key), list):
-                items = items[key]
-                break
-        else:
-            items = []
-    if not isinstance(items, list):
-        return []
-
-    result: list[Robbery] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        raw_status = item.get("status")
-        status, status_code = _status(raw_status)
-        if status_code not in (1, 2):
-            continue
-        server = item.get("server") if isinstance(item.get("server"), dict) else {}
-        teams = item.get("teams") if isinstance(item.get("teams"), dict) else {}
-        team_counts = item.get("team_counts") if isinstance(item.get("team_counts"), dict) else {}
-        server_teams = server.get("teams") if isinstance(server.get("teams"), dict) else {}
-        count_objects = [item, server, teams, team_counts, server_teams]
-
-        players_value = _first(server, "players", "player_count", "players_count", default=_first(item, "players", "player_count", "players_count"))
-        total_players = len(players_value) if isinstance(players_value, list) else _number(players_value)
-        criminals = _nested_number(count_objects, ("criminals", "criminal", "criminal_count", "criminals_count"))
-        cops = _nested_number(count_objects, ("cops", "cop", "cop_count", "cops_count", "police"))
-        if isinstance(players_value, list):
-            teams_list = [str(p.get("team", "")).casefold() for p in players_value if isinstance(p, dict)]
-            if teams_list:
-                if criminals is None:
-                    criminals = sum(1 for x in teams_list if x == "criminal")
-                if cops is None:
-                    cops = sum(1 for x in teams_list if x in ("cop", "police"))
-        if total_players is None and criminals is not None and cops is not None:
-            total_players = criminals + cops
-        players = str(total_players) if total_players is not None else "—"
-
-        job_id = str(_first(item, "job_id", "jobId", default=_first(server, "job_id", "jobId")))
-        name = str(_first(item, "name", "display_name", "marker_name", default="—"))
-        marker = str(_first(item, "marker_name", default=name))
-        timestamp = str(_first(item, "timestamp", "opened_at", "open_time", "created_at", default=""))
-        opening_value = _first(item, "opening_time", "opened_at", "open_time", "timestamp", default="")
-        result.append(Robbery(
-            name=name,
-            marker=marker,
-            status=status,
-            status_code=status_code,
-            opening_time=_format_opening_time(opening_value),
-            job_id=job_id,
-            server_time=str(_first(server, "server_time", default=_first(item, "server_time", default="—"))),
-            players=players,
-            total_players=total_players,
-            criminals=criminals,
-            cops=cops,
-            region=_region(item, server),
-            server_full=_is_server_full(criminals, cops),
-            timestamp=timestamp,
-            raw=item,
-        ))
-    return result
 
 
 def _muffin_status(value: Any) -> tuple[str, int]:
@@ -626,7 +478,7 @@ def normalize_muffin_feed(data: Any) -> list[Robbery]:
             name = str(entry.get("name") or MUFFIN_ROBBERIES.get(str(robbery_id), f"Robbery {robbery_id}"))
             rows.append(Robbery(
                 name=name, marker=name, status=status, status_code=code,
-                opening_time=_format_opening_time(timestamp), job_id=job_id, server_time="—",
+                opening_time=_format_opening_time(timestamp), job_id=job_id,
                 players=str(total) if total is not None else "—", total_players=total,
                 criminals=criminals, cops=cops, region=region,
                 server_full=_is_server_full(criminals, cops), timestamp=timestamp,
@@ -706,7 +558,7 @@ def _safe_add(screen: Any, y: int, x: int, text: str, attr: int = 0, width: int 
 
 
 def _init_colors() -> dict[str, int]:
-    colors = {"normal": curses.A_NORMAL, "title": curses.A_BOLD, "green": curses.A_BOLD, "yellow": curses.A_BOLD, "red": curses.A_BOLD, "cyan": curses.A_BOLD, "dim": curses.A_DIM, "selected": curses.A_REVERSE | curses.A_BOLD}
+    colors = {"normal": curses.A_NORMAL, "title": curses.A_BOLD, "green": curses.A_BOLD, "yellow": curses.A_BOLD, "red": curses.A_BOLD, "cyan": curses.A_BOLD, "dim": getattr(curses, "A_DIM", curses.A_NORMAL), "selected": curses.A_REVERSE | curses.A_BOLD}
     if not curses.has_colors():
         return colors
     curses.start_color()
@@ -831,14 +683,6 @@ def render_ui(screen: Any, colors: dict[str, int], t: Translator, rows: list[Rob
     screen.refresh()
 
 
-def read_command(timeout: float) -> str | None:
-    ready, _, _ = select.select([sys.stdin], [], [], timeout)
-    return sys.stdin.readline().strip().lower() if ready else None
-
-
-LEGACY_STATE = Path.home() / ".local" / "share" / "hyperchrome-tracker" / "storage-state.json"
-
-
 def read_muffin_token(path: Path = MUFFIN_TOKEN_PATH) -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
@@ -846,44 +690,12 @@ def read_muffin_token(path: Path = MUFFIN_TOKEN_PATH) -> str:
         return ""
 
 
-def _write_private(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(content, encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(path)
+def save_token(token: str) -> None:
+    plat.write_private(MUFFIN_TOKEN_PATH, token)
 
 
-def save_token(provider: str, token: str, state_path: Path) -> None:
-    """Store the pasted token: a cookie in the Playwright state, or a plain private file for MuffinHook."""
-    if provider == "muffinhook":
-        _write_private(MUFFIN_TOKEN_PATH, token)
-        return
-    cookies: list[dict[str, Any]] = []
-    if state_path.exists():
-        try:
-            old = json.loads(state_path.read_text(encoding="utf-8"))
-            cookies = [c for c in old.get("cookies", []) if c.get("name") != "jbcl_token"]
-        except (OSError, ValueError):
-            cookies = []
-    cookies.append({
-        "name": "jbcl_token", "value": token, "domain": ".jailbreakchangelogs.com",
-        "path": "/", "expires": -1, "httpOnly": False, "secure": True, "sameSite": "Lax",
-    })
-    _write_private(state_path, json.dumps({"cookies": cookies, "origins": []}))
-
-
-def has_session(provider: str, state_path: Path) -> bool:
-    if provider == "muffinhook":
-        return bool(read_muffin_token())
-    if state_path.exists():
-        return True
-    if LEGACY_STATE.exists():
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(LEGACY_STATE, state_path)
-        state_path.chmod(0o600)
-        return True
-    return False
+def has_session() -> bool:
+    return bool(read_muffin_token())
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict[str, Any] | None:
@@ -1016,12 +828,9 @@ def tui_input(screen: Any, colors: dict[str, int], t: Translator, title: str, la
         error = ""
 
 
-def tui_token_step(screen: Any, colors: dict[str, int], t: Translator, provider: str, state_path: Path, can_keep: bool) -> str:
+def tui_token_step(screen: Any, colors: dict[str, int], t: Translator, can_keep: bool) -> str:
     """Ask for the token. Returns 'saved', 'kept' (empty input, existing token) or 'back' (Esc)."""
-    if provider == "muffinhook":
-        body = t("muffin_howto")
-    else:
-        body = t("auth_howto", url=SITE_URL)
+    body = t("muffin_howto")
     if can_keep:
         body += "\n\n" + t("token_keep")
     error = ""
@@ -1037,18 +846,13 @@ def tui_token_step(screen: Any, colors: dict[str, int], t: Translator, provider:
         if any(ch.isspace() for ch in value):
             error = t("auth_invalid")
             continue
-        save_token(provider, value, state_path)
+        save_token(value)
         return "saved"
 
 
-def provider_title(t: Translator, provider: str) -> str:
-    return t("provider_muffin") if provider == "muffinhook" else t("provider_only")
-
-
-def setup_wizard(screen: Any, colors: dict[str, int], existing: dict[str, Any], config_path: Path, state_path: Path) -> dict[str, Any] | None:
-    """Language -> source -> token. Esc steps back; Esc on the first step cancels."""
+def setup_wizard(screen: Any, colors: dict[str, int], existing: dict[str, Any], config_path: Path) -> dict[str, Any] | None:
+    """Language -> token. Esc steps back; Esc on the first step cancels."""
     language = str(existing.get("language", "ru"))
-    provider = str(existing.get("provider", PROVIDERS[0]))
     step = 0
     while True:
         t = Translator(language)
@@ -1058,23 +862,14 @@ def setup_wizard(screen: Any, colors: dict[str, int], existing: dict[str, Any], 
                 return None
             language = ("ru", "en")[picked]
             step = 1
-        elif step == 1:
-            picked = tui_choice(screen, colors, t, f"{t('wizard_title')} · {t('choose_provider')}", [provider_title(t, p) for p in PROVIDERS], index=PROVIDERS.index(provider) if provider in PROVIDERS else 0)
-            if picked is None:
-                step = 0
-                continue
-            provider = PROVIDERS[picked]
-            step = 2
         else:
-            result = tui_token_step(screen, colors, t, provider, state_path, has_session(provider, state_path) and provider == existing.get("provider", provider))
+            result = tui_token_step(screen, colors, t, has_session())
             if result == "back":
-                step = 1
+                step = 0
                 continue
             config = {
                 "setup_complete": True,
                 "language": language,
-                "provider": provider,
-                "state_path": str(state_path),
                 "pity_cooldown_enabled": bool(existing.get("pity_cooldown_enabled", False)),
                 "pity_delay": float(existing.get("pity_delay", DEFAULT_PITY_DELAY)),
             }
@@ -1082,12 +877,12 @@ def setup_wizard(screen: Any, colors: dict[str, int], existing: dict[str, Any], 
             return config
 
 
-def run_setup(force: bool = False, config_path: Path = CONFIG_PATH, state_path: Path = DEFAULT_STATE) -> dict[str, Any]:
+def run_setup(force: bool = False, config_path: Path = CONFIG_PATH) -> dict[str, Any]:
     existing = load_config(config_path)
     if existing and not force:
         return existing
     with tui_screen() as (screen, colors):
-        config = setup_wizard(screen, colors, existing or {}, config_path, state_path)
+        config = setup_wizard(screen, colors, existing or {}, config_path)
     if config is None:
         if existing:
             return existing
@@ -1095,22 +890,20 @@ def run_setup(force: bool = False, config_path: Path = CONFIG_PATH, state_path: 
     return config
 
 
-def settings_menu(screen: Any, colors: dict[str, int], t: Translator, config: dict[str, Any], config_path: Path, state_path: Path, auto: AutoJoin) -> tuple[Translator, bool]:
-    """Modal settings screen. Returns the (possibly new) translator and whether the data source must restart."""
+def settings_menu(screen: Any, colors: dict[str, int], t: Translator, config: dict[str, Any], config_path: Path, auto: AutoJoin) -> tuple[Translator, bool]:
+    """Modal settings screen. Returns the (possibly new) translator and whether the data fetch must restart."""
     restart = False
     index = 0
     while True:
         language = str(config.get("language", "ru"))
-        provider = str(config.get("provider", PROVIDERS[0]))
         items = [
             f"{t('language').capitalize()}: {'Русский' if language == 'ru' else 'English'}",
-            f"{t('source')}: {provider_title(t, provider)}",
             f"{t('delay').capitalize()} ({t('seconds')}): {int(auto.pity_delay)}",
             t("change_token"),
             t("back").capitalize(),
         ]
         picked = tui_choice(screen, colors, t, t("settings").capitalize(), items, index=index)
-        if picked is None or picked == 4:
+        if picked is None or picked == 3:
             break
         index = picked
         if picked == 0:
@@ -1120,18 +913,6 @@ def settings_menu(screen: Any, colors: dict[str, int], t: Translator, config: di
                 save_config(config, config_path)
                 t = Translator(config["language"])
         elif picked == 1:
-            choice = tui_choice(screen, colors, t, t("source"), [provider_title(t, p) for p in PROVIDERS], index=PROVIDERS.index(provider) if provider in PROVIDERS else 0)
-            if choice is None or PROVIDERS[choice] == provider:
-                continue
-            new_provider = PROVIDERS[choice]
-            if not has_session(new_provider, state_path):
-                if tui_token_step(screen, colors, t, new_provider, state_path, False) != "saved":
-                    continue
-            config["provider"] = new_provider
-            save_config(config, config_path)
-            restart = True
-            break
-        elif picked == 2:
             error = ""
             while True:
                 value = tui_input(screen, colors, t, t("settings").capitalize(), f"{t('delay').capitalize()} ({t('seconds')})", initial=str(int(auto.pity_delay)), error=error)
@@ -1143,52 +924,15 @@ def settings_menu(screen: Any, colors: dict[str, int], t: Translator, config: di
                     save_config(config, config_path)
                     break
                 error = t("invalid_number")
-        elif picked == 3:
-            if tui_token_step(screen, colors, t, provider, state_path, True) == "saved":
+        elif picked == 2:
+            if tui_token_step(screen, colors, t, True) == "saved":
                 restart = True
                 break
     return t, restart
 
 
-def _process_rows() -> list[tuple[int, str]]:
-    try:
-        result = subprocess.run(["ps", "-eo", "pid=,comm="], capture_output=True, text=True, timeout=3, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    rows: list[tuple[int, str]] = []
-    names = {"sober", "robloxplayerbeta", "robloxplayer", "roblox"}
-    for line in result.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[1].casefold() in names:
-            try:
-                pid = int(parts[0])
-            except ValueError:
-                continue
-            if pid != os.getpid():
-                rows.append((pid, parts[1]))
-    return rows
-
-
-def roblox_client_running() -> bool:
-    return bool(_process_rows())
-
-
-def close_roblox_clients() -> int:
-    processes = _process_rows()
-    for pid, _ in processes:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            continue
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _process_rows():
-        time.sleep(0.1)
-    for pid, _ in _process_rows():
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    return len(processes)
+roblox_client_running = plat.roblox_client_running
+close_roblox_clients = plat.close_roblox_clients
 
 
 def err_text(t: Translator, error: Any) -> str:
@@ -1197,366 +941,272 @@ def err_text(t: Translator, error: Any) -> str:
     return t(text) if text in TRANSLATIONS["en"] else text
 
 
-def sober_available() -> bool:
-    if not shutil.which("flatpak"):
-        return False
-    return subprocess.run(["flatpak", "info", "org.vinegarhq.Sober"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
-
-
-def launch_sober(uri: str, require_sober: bool = False) -> subprocess.Popen[Any]:
-    if sober_available():
-        command = ["flatpak", "run", "org.vinegarhq.Sober", uri]
-    elif require_sober:
-        raise RuntimeError("sober_missing")
-    else:
-        opener = shutil.which("xdg-open")
-        if not opener:
-            raise RuntimeError("no_opener")
-        command = [opener, uri]
-    close_roblox_clients()
-    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+launch_sober = plat.launch_client
 
 
 async def run(args: argparse.Namespace) -> int:
     config_path = Path(args.config).expanduser()
-    state_path_arg = Path(args.state).expanduser() if args.state else None
-    config = run_setup(force=args.setup or args.login, config_path=config_path, state_path=state_path_arg or DEFAULT_STATE)
+    config = run_setup(force=args.setup, config_path=config_path)
     language = str(config.get("language", "ru"))
     t = Translator(language)
-    state_path = state_path_arg or Path(str(config.get("state_path", DEFAULT_STATE))).expanduser()
-    log.info("start: state=%s exists=%s", state_path, state_path.exists())
-    provider = str(config.get("provider", PROVIDERS[0]))
-    muffin = provider == "muffinhook"
-    if not has_session(provider, state_path):
+    log.info("start")
+    if not has_session():
         with tui_screen() as (setup_screen, setup_colors):
-            token_result = tui_token_step(setup_screen, setup_colors, t, provider, state_path, False)
+            token_result = tui_token_step(setup_screen, setup_colors, t, False)
         if token_result != "saved":
             log.error("exit: no session")
             print(t("login_required"), f"(log: {LOG_PATH})")
             return 2
-    muffin_token = read_muffin_token() if muffin else ""
+    muffin_token = read_muffin_token()
 
-    from playwright.async_api import BrowserContext, TimeoutError as PlaywrightTimeoutError, async_playwright
+    feed: list[Robbery] = []
+    frame_seq = 0
+    connected = False
+    last_error: str | None = None
 
-    async with async_playwright() as pw:
-        browser = context = page = None
-        if not muffin:
-            browser = await pw.chromium.launch(headless=True)
-            context = await browser.new_context(storage_state=str(state_path) if state_path.exists() else None)
-            page = await context.new_page()
-        feed: list[Robbery] = []
-        last_frame_at = time.monotonic()
-        frame_seq = 0
-        connected = False
-        last_error: str | None = None
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    screen = curses.initscr()
+    colors: dict[str, int] = {}
+    auto = AutoJoin(
+        pity_enabled=bool(config.get("pity_cooldown_enabled", False)),
+        pity_delay=float(config.get("pity_delay", DEFAULT_PITY_DELAY)),
+    )
+    telemetry = SessionTelemetry()
+    selected = 0
+    filter_text = ""
+    message = ""
+    prompt_mode: str | None = None
+    prompt_buffer = ""
+    reload_task: asyncio.Task[None] | None = None
+    auto_refresh_task: asyncio.Task[None] | None = None
+    auto_refresh_seq = 0
+    muffin_task: asyncio.Task[None] | None = None
+    restart = False
 
-        async def handle_ws(ws: Any) -> None:
-            nonlocal connected, last_error, feed
-            if "jailbreakchangelogs" not in ws.url:
-                return
+    async def fetch_muffin() -> None:
+        nonlocal feed, connected, last_error, frame_seq
+        try:
+            data = await asyncio.to_thread(muffin_request, muffin_token)
+            feed = normalize_muffin_feed(data)
             connected = True
+            last_error = None
+            frame_seq += 1
+            log.info("muffinhook feed updated: %d active", len(feed))
+        except (OSError, RuntimeError) as exc:
+            connected = False
+            text = str(exc)
+            last_error = err_text(t, text)
+            log.warning("muffinhook fetch failed: %s", exc)
 
-            async def on_frame(payload: Any) -> None:
-                nonlocal feed, last_error, last_frame_at, frame_seq
-                try:
-                    message = json.loads(payload if isinstance(payload, str) else payload.decode())
-                    if message.get("action") == "recent_robberies" and message.get("data") is not None:
-                        feed = normalize_feed(message["data"])
-                        last_frame_at = time.monotonic()
-                        frame_seq += 1
-                        log.info("feed updated: %d active", len(feed))
-                except (ValueError, UnicodeDecodeError, AttributeError) as exc:
-                    last_error = f"{t('ws_data_error')}: {exc}"
+    async def muffin_poller() -> None:
+        while True:
+            await asyncio.sleep(MUFFIN_POLL_SECONDS)
+            await fetch_muffin()
 
-            ws.on("framereceived", on_frame)
+    try:
+        curses.noecho()
+        curses.cbreak()
+        screen.keypad(True)
+        screen.nodelay(True)
+        curses.curs_set(0)
+        colors = _init_colors()
+        render_ui(screen, colors, t, feed, 0, "", False, None, auto, telemetry, "", False)
+        await fetch_muffin()
+        muffin_task = asyncio.create_task(muffin_poller())
+        dirty = True
+        last_render = 0.0
+        last_client_check = -CLIENT_CHECK_SECONDS
+        client_running = False
+        log.info("first fetch done: connected=%s feed=%d", connected, len(feed))
 
-        if page is not None:
-            page.on("websocket", lambda ws: asyncio.create_task(handle_ws(ws)))
-        os.environ.setdefault("ESCDELAY", "25")
-        try:
-            locale.setlocale(locale.LC_ALL, "")
-        except locale.Error:
-            pass
-        screen = curses.initscr()
-        colors: dict[str, int] = {}
-        auto = AutoJoin(
-            pity_enabled=bool(config.get("pity_cooldown_enabled", False)),
-            pity_delay=float(config.get("pity_delay", DEFAULT_PITY_DELAY)),
-        )
-        telemetry = SessionTelemetry()
-        selected = 0
-        filter_text = ""
-        message = ""
-        prompt_mode: str | None = None
-        prompt_buffer = ""
-        reload_task: asyncio.Task[None] | None = None
-        auto_refresh_task: asyncio.Task[None] | None = None
-        auto_refresh_seq = 0
-        muffin_task: asyncio.Task[None] | None = None
-        restart = False
-
-        async def fetch_muffin() -> None:
-            nonlocal feed, connected, last_error, last_frame_at, frame_seq
-            try:
-                data = await asyncio.to_thread(muffin_request, muffin_token)
-                feed = normalize_muffin_feed(data)
-                connected = True
-                last_error = None
-                last_frame_at = time.monotonic()
-                frame_seq += 1
-                log.info("muffinhook feed updated: %d active", len(feed))
-            except (OSError, RuntimeError) as exc:
-                connected = False
-                text = str(exc)
-                last_error = err_text(t, text)
-                log.warning("muffinhook fetch failed: %s", exc)
-
-        async def muffin_poller() -> None:
-            while True:
-                await asyncio.sleep(MUFFIN_POLL_SECONDS)
-                await fetch_muffin()
-
-        try:
-            curses.noecho()
-            curses.cbreak()
-            screen.keypad(True)
-            screen.nodelay(True)
-            curses.curs_set(0)
-            colors = _init_colors()
-            render_ui(screen, colors, t, feed, 0, "", False, None, auto, telemetry, "", False)
-            if muffin:
-                await fetch_muffin()
-                muffin_task = asyncio.create_task(muffin_poller())
-                body = ""
-            else:
-                await page.goto(SITE_URL, wait_until="domcontentloaded", timeout=60000)
-                deadline = time.monotonic() + 8.0
-                while not feed and time.monotonic() < deadline:
-                    await asyncio.sleep(0.1)
-                body = await page.locator("body").inner_text()
-            last_frame_at = time.monotonic()
-            dirty = True
-            last_render = 0.0
-            last_client_check = -CLIENT_CHECK_SECONDS
-            client_running = False
-            log.info("page loaded: url=%s ws_connected=%s feed=%d body_head=%r", page.url if page else "muffinhook", connected, len(feed), body[:120])
-            if not muffin and not connected and not feed and any(token in body for token in ("Login", "Log in", "Войти")):
-                last_error = f"{t('login_required')} (log: {LOG_PATH})"
-                log.warning("login wall: no websocket and login text on page")
-
-            async def refresh_feed() -> None:
-                nonlocal connected, last_error
-                if muffin:
-                    await fetch_muffin()
-                    return
-                connected = False
-                seq_before = frame_seq
-                try:
-                    await page.reload(wait_until="domcontentloaded", timeout=15000)
-                    deadline_at = time.monotonic() + 10.0
-                    while frame_seq == seq_before and time.monotonic() < deadline_at:
-                        await asyncio.sleep(0.1)
-                except PlaywrightTimeoutError as exc:
-                    last_error = f"refresh timeout: {exc}"
-                    log.warning("refresh timeout: %s", exc)
-
-            while True:
-                visible = filtered_rows(feed, filter_text)
-                selected = max(0, min(selected, max(0, len(visible) - 1)))
-                now = time.monotonic()
-                if now - last_client_check >= CLIENT_CHECK_SECONDS:
-                    client_running = await asyncio.to_thread(roblox_client_running)
-                    last_client_check = now
-                if dirty or now - last_render >= RENDER_INTERVAL_SECONDS:
-                    prompt_labels = {"filter": t("filter"), "delay": f"{t('delay')} ({t('seconds')})", "max_players": t("max_players")}
-                    render_ui(screen, colors, t, feed, selected, filter_text, connected, last_error, auto, telemetry, message, client_running,
-                              prompt_labels.get(prompt_mode or "", ""), prompt_buffer if prompt_mode else None,
-                              t("reconnect") if reload_task is not None and not reload_task.done() else "")
-                    message = ""
-                    dirty = False
-                    last_render = now
-                if (
-                    not auto.enabled
-                    and now - last_frame_at >= FEED_REFRESH_SECONDS
-                    and (reload_task is None or reload_task.done())
-                ):
-                    log.warning("no feed frame for %ds, reloading page", FEED_REFRESH_SECONDS)
-                    last_frame_at = now
-                    reload_task = asyncio.create_task(refresh_feed())
-
-                if auto.enabled:
-                    if auto.process is not None:
-                        if auto.process.poll() is not None:
-                            auto.process = None
-                            if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
-                                delay = AUTO_RETRY_SECONDS
-                                auto.phase = "early_exit"
-                                log.info("client closed after %.0fs (<%ds), relaunching without pity", time.monotonic() - auto.started_at, EARLY_EXIT_SECONDS)
-                            else:
-                                delay = auto.pity_delay if auto.pity_enabled else AUTO_RETRY_SECONDS
-                                auto.phase = "process_done"
-                            auto.retry_at = time.monotonic() + delay
-                    elif auto_refresh_task is None and time.monotonic() >= auto.retry_at:
-                        auto_refresh_seq = frame_seq
-                        auto.phase = "refreshing"
-                        auto_refresh_task = asyncio.create_task(refresh_feed())
-                    elif auto_refresh_task is not None and auto_refresh_task.done():
-                        auto_refresh_task = None
-                        candidate = latest_for_marker(feed, auto.marker, auto.filters, auto.last_job) if frame_seq != auto_refresh_seq else None
-                        if candidate is None:
-                            auto.phase = "no_candidate"
-                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
-                        elif not candidate.joinable:
-                            auto.phase = "no_server_id"
-                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+        while True:
+            visible = filtered_rows(feed, filter_text)
+            selected = max(0, min(selected, max(0, len(visible) - 1)))
+            now = time.monotonic()
+            if now - last_client_check >= CLIENT_CHECK_SECONDS:
+                client_running = await asyncio.to_thread(roblox_client_running)
+                last_client_check = now
+            if dirty or now - last_render >= RENDER_INTERVAL_SECONDS:
+                prompt_labels = {"filter": t("filter"), "delay": f"{t('delay')} ({t('seconds')})", "max_players": t("max_players")}
+                render_ui(screen, colors, t, feed, selected, filter_text, connected, last_error, auto, telemetry, message, client_running,
+                          prompt_labels.get(prompt_mode or "", ""), prompt_buffer if prompt_mode else None,
+                          t("reconnect") if reload_task is not None and not reload_task.done() else "")
+                message = ""
+                dirty = False
+                last_render = now
+            if auto.enabled:
+                if auto.process is not None:
+                    if auto.process.poll() is not None:
+                        auto.process = None
+                        if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
+                            delay = AUTO_RETRY_SECONDS
+                            auto.phase = "early_exit"
+                            log.info("client closed after %.0fs (<%ds), relaunching without pity", time.monotonic() - auto.started_at, EARLY_EXIT_SECONDS)
                         else:
-                            try:
-                                uri = await asyncio.to_thread(resolve_join_uri, candidate, muffin_token)
-                                if not uri:
-                                    raise RuntimeError("no_server_id")
-                                auto.process = launch_sober(uri, require_sober=True)
-                                auto.current_job = candidate.job_id
-                                auto.last_job = candidate.job_id
-                                auto.started_at = time.monotonic()
-                                auto.launches += 1
-                                telemetry.launches += 1
-                                telemetry.last_launch = time.time()
-                                auto.phase = "waiting_process"
-                                auto.last_error = ""
-                            except (OSError, RuntimeError) as exc:
-                                auto.last_error = str(exc)
-                                auto.phase = "error"
-                                auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
-
-                try:
-                    raw_key = screen.get_wch()
-                except curses.error:
-                    await asyncio.sleep(INPUT_POLL_SECONDS)
-                    continue
-                dirty = True
-
-                if prompt_mode is not None:
-                    if raw_key in ("\n", "\r", curses.KEY_ENTER):
-                        if prompt_mode == "filter":
-                            filter_text = prompt_buffer.strip()
-                            selected = 0
-                        elif prompt_buffer.strip().isdigit():
-                            number = int(prompt_buffer.strip())
-                            if prompt_mode == "delay":
-                                auto.pity_delay = float(number)
-                                config["pity_delay"] = auto.pity_delay
-                                save_config(config, config_path)
-                            elif prompt_mode == "max_players":
-                                auto.filters.max_players = number
-                                auto.filters.player_count = True
-                        elif prompt_buffer.strip():
-                            message = t("invalid_number")
-                        prompt_mode, prompt_buffer = None, ""
-                    elif raw_key == "\x1b":
-                        prompt_mode, prompt_buffer = None, ""
-                    elif raw_key in ("\x7f", "\b", curses.KEY_BACKSPACE):
-                        prompt_buffer = prompt_buffer[:-1]
-                    elif isinstance(raw_key, str) and raw_key.isprintable() and len(prompt_buffer) < 40:
-                        prompt_buffer += raw_key
-                    continue
-
-                if raw_key == curses.KEY_UP:
-                    action = "up"
-                elif raw_key == curses.KEY_DOWN:
-                    action = "down"
-                elif raw_key in ("\n", "\r", curses.KEY_ENTER):
-                    action = "enter"
-                elif raw_key == "\x1b":
-                    action = "q"
-                elif isinstance(raw_key, str):
-                    action = normalize_key(raw_key)
-                else:
-                    action = ""
-
-                if action == "q":
-                    break
-                if action in ("up", "k"):
-                    selected = max(0, selected - 1)
-                elif action in ("down", "j"):
-                    selected = min(max(0, len(visible) - 1), selected + 1)
-                elif action == "/":
-                    prompt_mode, prompt_buffer = "filter", filter_text
-                elif action == "c":
-                    filter_text = ""
-                    selected = 0
-                elif action == "r":
-                    if reload_task is None or reload_task.done():
-                        reload_task = asyncio.create_task(refresh_feed())
-                elif action == "a":
-                    if auto.enabled:
-                        if auto_refresh_task is not None:
-                            auto_refresh_task.cancel()
-                            auto_refresh_task = None
-                        auto.stop()
-                        message = t("auto_disabled")
-                    elif visible:
-                        auto.enabled = True
-                        auto.marker = visible[selected].marker
-                        auto.last_job = ""
-                        auto.phase = "refreshing"
-                        auto.last_error = ""
-                        auto.retry_at = 0.0
-                        message = t("auto_enabled", marker=auto.marker)
+                            delay = auto.pity_delay if auto.pity_enabled else AUTO_RETRY_SECONDS
+                            auto.phase = "process_done"
+                        auto.retry_at = time.monotonic() + delay
+                elif auto_refresh_task is None and time.monotonic() >= auto.retry_at:
+                    auto_refresh_seq = frame_seq
+                    auto.phase = "refreshing"
+                    auto_refresh_task = asyncio.create_task(fetch_muffin())
+                elif auto_refresh_task is not None and auto_refresh_task.done():
+                    auto_refresh_task = None
+                    candidate = latest_for_marker(feed, auto.marker, auto.filters, auto.last_job) if frame_seq != auto_refresh_seq else None
+                    if candidate is None:
+                        auto.phase = "no_candidate"
+                        auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+                    elif not candidate.joinable:
+                        auto.phase = "no_server_id"
+                        auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
                     else:
-                        message = t("no_selection")
-                elif action == "f":
-                    auto.filters.skip_full = not auto.filters.skip_full
-                elif action == "o":
-                    auto.filters.only_open = not auto.filters.only_open
-                elif action == "n":
-                    if auto.filters.player_count:
-                        auto.filters.player_count = False
-                    else:
-                        prompt_mode, prompt_buffer = "max_players", str(auto.filters.max_players)
-                elif action == "s":
-                    screen.nodelay(False)
-                    t, restart = await asyncio.to_thread(settings_menu, screen, colors, t, config, config_path, state_path, auto)
-                    screen.nodelay(True)
-                    language = t.language
-                    dirty = True
-                    if restart:
-                        break
-                elif action == "p":
-                    auto.pity_enabled = not auto.pity_enabled
-                    config["pity_cooldown_enabled"] = auto.pity_enabled
-                    save_config(config, config_path)
-                elif action == "enter":
-                    if visible:
-                        row = visible[selected]
-                        if row.joinable:
-                            try:
-                                uri = await asyncio.to_thread(resolve_join_uri, row, muffin_token)
-                                if not uri:
-                                    raise RuntimeError("no_server_id")
-                                await asyncio.to_thread(launch_sober, uri)
-                                telemetry.launches += 1
-                                telemetry.last_launch = time.time()
-                                message = t("launch_sent", name=row.name)
-                            except (OSError, RuntimeError) as exc:
-                                message = err_text(t, exc)
-                        else:
-                            message = t("no_server_id")
-        finally:
-            for task in (reload_task, auto_refresh_task, muffin_task):
-                if task is not None:
-                    task.cancel()
-            auto.stop()
+                        try:
+                            uri = await asyncio.to_thread(resolve_join_uri, candidate, muffin_token)
+                            if not uri:
+                                raise RuntimeError("no_server_id")
+                            auto.process = launch_sober(uri, require_sober=True)
+                            auto.current_job = candidate.job_id
+                            auto.last_job = candidate.job_id
+                            auto.started_at = time.monotonic()
+                            auto.launches += 1
+                            telemetry.launches += 1
+                            telemetry.last_launch = time.time()
+                            auto.phase = "waiting_process"
+                            auto.last_error = ""
+                        except (OSError, RuntimeError) as exc:
+                            auto.last_error = str(exc)
+                            auto.phase = "error"
+                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+
             try:
-                curses.nocbreak()
-                screen.keypad(False)
-                curses.echo()
-                curses.endwin()
+                raw_key = screen.get_wch()
             except curses.error:
-                pass
-            if context is not None:
-                await context.close()
-            if browser is not None:
-                await browser.close()
+                await asyncio.sleep(INPUT_POLL_SECONDS)
+                continue
+            dirty = True
+
+            if prompt_mode is not None:
+                if raw_key in ("\n", "\r", curses.KEY_ENTER):
+                    if prompt_mode == "filter":
+                        filter_text = prompt_buffer.strip()
+                        selected = 0
+                    elif prompt_buffer.strip().isdigit():
+                        number = int(prompt_buffer.strip())
+                        if prompt_mode == "delay":
+                            auto.pity_delay = float(number)
+                            config["pity_delay"] = auto.pity_delay
+                            save_config(config, config_path)
+                        elif prompt_mode == "max_players":
+                            auto.filters.max_players = number
+                            auto.filters.player_count = True
+                    elif prompt_buffer.strip():
+                        message = t("invalid_number")
+                    prompt_mode, prompt_buffer = None, ""
+                elif raw_key == "\x1b":
+                    prompt_mode, prompt_buffer = None, ""
+                elif raw_key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    prompt_buffer = prompt_buffer[:-1]
+                elif isinstance(raw_key, str) and raw_key.isprintable() and len(prompt_buffer) < 40:
+                    prompt_buffer += raw_key
+                continue
+
+            if raw_key == curses.KEY_UP:
+                action = "up"
+            elif raw_key == curses.KEY_DOWN:
+                action = "down"
+            elif raw_key in ("\n", "\r", curses.KEY_ENTER):
+                action = "enter"
+            elif raw_key == "\x1b":
+                action = "q"
+            elif isinstance(raw_key, str):
+                action = normalize_key(raw_key)
+            else:
+                action = ""
+
+            if action == "q":
+                break
+            if action in ("up", "k"):
+                selected = max(0, selected - 1)
+            elif action in ("down", "j"):
+                selected = min(max(0, len(visible) - 1), selected + 1)
+            elif action == "/":
+                prompt_mode, prompt_buffer = "filter", filter_text
+            elif action == "c":
+                filter_text = ""
+                selected = 0
+            elif action == "r":
+                if reload_task is None or reload_task.done():
+                    reload_task = asyncio.create_task(fetch_muffin())
+            elif action == "a":
+                if auto.enabled:
+                    if auto_refresh_task is not None:
+                        auto_refresh_task.cancel()
+                        auto_refresh_task = None
+                    auto.stop()
+                    message = t("auto_disabled")
+                elif visible:
+                    auto.enabled = True
+                    auto.marker = visible[selected].marker
+                    auto.last_job = ""
+                    auto.phase = "refreshing"
+                    auto.last_error = ""
+                    auto.retry_at = 0.0
+                    message = t("auto_enabled", marker=auto.marker)
+                else:
+                    message = t("no_selection")
+            elif action == "f":
+                auto.filters.skip_full = not auto.filters.skip_full
+            elif action == "o":
+                auto.filters.only_open = not auto.filters.only_open
+            elif action == "n":
+                if auto.filters.player_count:
+                    auto.filters.player_count = False
+                else:
+                    prompt_mode, prompt_buffer = "max_players", str(auto.filters.max_players)
+            elif action == "s":
+                screen.nodelay(False)
+                t, restart = await asyncio.to_thread(settings_menu, screen, colors, t, config, config_path, auto)
+                screen.nodelay(True)
+                language = t.language
+                dirty = True
+                if restart:
+                    break
+            elif action == "p":
+                auto.pity_enabled = not auto.pity_enabled
+                config["pity_cooldown_enabled"] = auto.pity_enabled
+                save_config(config, config_path)
+            elif action == "enter":
+                if visible:
+                    row = visible[selected]
+                    if row.joinable:
+                        try:
+                            uri = await asyncio.to_thread(resolve_join_uri, row, muffin_token)
+                            if not uri:
+                                raise RuntimeError("no_server_id")
+                            await asyncio.to_thread(launch_sober, uri)
+                            telemetry.launches += 1
+                            telemetry.last_launch = time.time()
+                            message = t("launch_sent", name=row.name)
+                        except (OSError, RuntimeError) as exc:
+                            message = err_text(t, exc)
+                    else:
+                        message = t("no_server_id")
+    finally:
+        for task in (reload_task, auto_refresh_task, muffin_task):
+            if task is not None:
+                task.cancel()
+        auto.stop()
+        try:
+            curses.nocbreak()
+            screen.keypad(False)
+            curses.echo()
+            curses.endwin()
+        except curses.error:
+            pass
     return RESTART_EXIT_CODE if restart else 0
 
 
@@ -1564,19 +1214,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="JailSpy server tracker TUI")
     parser.add_argument("--version", action="version", version=f"JailSpy {__version__}")
     parser.add_argument("--setup", action="store_true", help="re-run the setup wizard")
-    parser.add_argument("--login", action="store_true", help="compatibility alias for --setup")
     parser.add_argument("--config", default=str(CONFIG_PATH), help="path to the config file")
-    parser.add_argument("--state", default=None, help="path to the Playwright storage state JSON")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     setup_logging()
+    if curses is None:
+        print(Translator("en")("curses_missing"), file=sys.stderr)
+        raise SystemExit(1)
     try:
         arguments = parse_args()
         code = asyncio.run(run(arguments))
         while code == RESTART_EXIT_CODE:
-            arguments.setup = arguments.login = False
+            arguments.setup = False
             code = asyncio.run(run(arguments))
         log.info("exit code=%s", code)
         raise SystemExit(code)
