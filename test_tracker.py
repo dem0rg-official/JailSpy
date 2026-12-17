@@ -181,3 +181,75 @@ def test_windows_watcher_gives_up_if_client_never_appears():
 def test_launcher_name_in_messages():
     import jailspy_platform as plat
     assert plat.LAUNCHER in tracker.Translator("en")("login_required")
+
+
+def test_classify_handler():
+    import jailspy_platform as plat
+    assert plat.classify_handler(None) == "not registered"
+    assert plat.classify_handler(r'"C:\Users\u\AppData\Local\Bloxstrap\Bloxstrap.exe" "%1"') == "bloxstrap"
+    assert plat.classify_handler(r'"C:\Users\u\AppData\Local\Roblox\Versions\v\RobloxPlayerBeta.exe" "%1"') == "roblox"
+    assert plat.classify_handler(r'"C:\tools\x.exe" "%1"') == "unknown"
+
+
+def test_parse_tasklist_names_finds_bootstrapper_and_game():
+    import jailspy_platform as plat
+    out = '"Bloxstrap.exe","10","Console","1","1 K"\n"RobloxPlayerBeta.exe","11","Console","1","1 K"\n"chrome.exe","12","Console","1","1 K"\n'
+    assert plat.parse_tasklist_names(out) == [(10, "Bloxstrap.exe"), (11, "RobloxPlayerBeta.exe")]
+
+
+def test_windows_watcher_ignores_lingering_old_pid():
+    import jailspy_platform as plat
+    now = [0.0]
+    procs = [(99, "RobloxPlayerBeta.exe")]
+    watcher = plat.WindowsClientWatcher(lambda: list(procs), lambda: now[0], ignore_pids=frozenset({99}))
+    assert watcher.poll() is None and watcher.returncode is None   # old pid ignored
+    now[0] = 5; procs.clear()
+    assert watcher.poll() is None and watcher.returncode is None   # old pid exited, still waiting for new one
+    now[0] = 10; procs.append((100, "RobloxPlayerBeta.exe"))
+    assert watcher.poll() is None and watcher.returncode is None   # new pid seen
+    now[0] = 15; procs.clear()
+    assert watcher.poll() == 0 and watcher.returncode == 0         # new pid exited
+
+
+def test_run_quiet_handles_non_utf8_output():
+    import jailspy_platform as plat
+    # Simulate CP866 Russian Windows tasklist bytes under UTF-8 decoding
+    out = plat._run_quiet([sys.executable, "-c", 'import sys; sys.stdout.buffer.write(b\'"RobloxPlayerBeta.exe","4242","\\x8a\\xae\\xad\\xe1\\xae\\xab\\xec","1","300 \\x8a\\x81"\\r\\n\')'])
+    assert plat.parse_tasklist(out) == [(4242, "RobloxPlayerBeta.exe")]
+
+
+def test_muffin_request_wraps_http_exception(monkeypatch):
+    import http.client
+    import urllib.request
+    import pytest
+
+    def broken_urlopen(*args, **kwargs):
+        raise http.client.RemoteDisconnected("closed")
+
+    monkeypatch.setattr(urllib.request, "urlopen", broken_urlopen)
+    with pytest.raises(RuntimeError, match="MuffinHook HTTP error"):
+        tracker.muffin_request("tok")
+
+
+def test_clip_width_one():
+    assert tracker._clip("hello", 1) == "…"
+    assert tracker._clip("a", 1) == "a"
+
+
+def test_normalize_muffin_feed_new_robberies_schema():
+    data = [{
+        "_id": "srv-1",
+        "jobId": "job-new-1",
+        "lastUpdated": "2026-12-17T07:47:48.229Z",
+        "ServerInfo": {"CrimCount": 2, "PoliceCount": 1},
+        "Robberies": {
+            "1": {"id": 1, "status": "Open"},
+            "2": {"id": 2, "status": "In Robbery"},
+            "3": {"id": 3, "status": "Closed"},
+        },
+    }]
+    rows = tracker.normalize_muffin_feed(data)
+    assert [(r.name, r.status_code, r.job_id, r.total_players) for r in rows] == [
+        ("Rising Bank", 1, "job-new-1", 3),
+        ("Jewelry Store", 2, "job-new-1", 3),
+    ]

@@ -8,9 +8,9 @@ Current version: **0.3.1b** (beta) (`./Linux.sh --version`). Interface languages
 
 ## Requirements
 
-- Python 3.10+
-- **Linux:** standard library only, nothing to install. Flatpak `org.vinegarhq.Sober` for auto-join (manual join can fall back to `xdg-open`).
-- **Windows (experimental):** the Roblox client with the `roblox://` link handler registered (official client or Bloxstrap). `Windows.bat` installs the `windows-curses` package on first run.
+- Python 3.10+ (installed automatically on first run via `winget` on Windows or system package manager on Linux if missing)
+- **Linux:** standard library only, nothing to install. Flatpak `org.vinegarhq.Sober` for auto-join (offered automatically on first run; manual join can fall back to `xdg-open`).
+- **Windows (experimental):** the Roblox client with the `roblox://` link handler registered (official client or Bloxstrap). `Windows.bat` automatically creates a local `.venv` and installs `windows-curses` from `requirements.txt` on first run.
 - A [muffinhook.site](https://www.muffinhook.site) account (Discord sign-in)
 
 ## Quick start
@@ -74,7 +74,9 @@ The Windows port is new and has not been tested on a real machine yet. It differ
 - Roblox processes are found with `tasklist` and closed with `taskkill` (`RobloxPlayerBeta.exe`).
 - Because the Roblox launcher hands over to the game and exits, auto-join watches for `RobloxPlayerBeta.exe` instead of a child process. If the client does not appear within 45 seconds, JailSpy treats it as a failed launch and retries.
 
-Please report anything that misbehaves.
+The official Roblox client and Bloxstrap are the targets (untested so far; forks that keep the `RobloxPlayerBeta.exe` name should behave the same). A join goes through whichever program owns the `roblox://` link on your system. JailSpy only watches and closes `RobloxPlayerBeta.exe`, never the bootstrapper.
+
+If something does not work, run `Windows.bat --diagnose` and send the output. It shows which program owns the `roblox://` and `roblox-player://` links and which Roblox or Bloxstrap processes are running. Run it once with no game open and once while a game is open.
 
 ## Hotkeys
 

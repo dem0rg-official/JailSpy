@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import http.client
 import json
 import locale
 import logging
@@ -55,6 +56,7 @@ MUFFIN_ROBBERIES = {
 CONFIG_PATH = CONFIG_DIR / "config.json"
 INPUT_POLL_SECONDS = 0.02
 RENDER_INTERVAL_SECONDS = 0.5
+MESSAGE_DISPLAY_SECONDS = 4.0
 CLIENT_CHECK_SECONDS = 2.0
 AUTO_RETRY_SECONDS = 5.0
 EARLY_EXIT_SECONDS = 60.0
@@ -86,9 +88,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "error": "Ошибка",
         "robbery": "Ограбление",
         "status": "Статус",
-        "status_open": "Открыто",
-        "status_active": "Активно",
-        "status_unknown": "Неизвестно",
         "time": "Время",
         "server": "Сервер",
         "total": "Всего",
@@ -119,14 +118,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_unknown": "Неизвестно",
         "status_closed": "Завершено",
         "set_max_players": "макс. игроков",
-        "invalid_number": "Некорректное число",
         "filter_key": "фильтр",
         "reload": "обновить",
         "quit": "выход",
         "no_rows": "Нет активных ограблений",
         "no_candidate": "жду подходящий активный сервер",
         "refreshing": "обновляю список серверов перед подключением",
-        "waiting_process": "Sober запущен, жду завершения",
+        "waiting_process": "Roblox запущен, жду завершения",
         "process_done": "процесс завершён",
         "early_exit": "клиент закрыт раньше минуты, повторный запуск",
         "next_launch": "следующий запуск через",
@@ -149,7 +147,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "filters": "Фильтры",
         "skip_full": "пропускать полные",
         "only_open": "только открытые",
-        "max_players": "макс. игроков",
         "pity_on": "вкл",
         "pity_off": "выкл",
         "pity_status": "Pity cooldown",
@@ -223,14 +220,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_unknown": "Unknown",
         "status_closed": "Completed",
         "set_max_players": "max players",
-        "invalid_number": "Invalid number",
         "filter_key": "filter",
         "reload": "reload",
         "quit": "quit",
         "no_rows": "No active robberies",
         "no_candidate": "waiting for a matching active server",
         "refreshing": "refreshing server list before joining",
-        "waiting_process": "Sober launched, waiting for exit",
+        "waiting_process": "Roblox launched, waiting for exit",
         "process_done": "process exited",
         "early_exit": "client closed within a minute, relaunching",
         "next_launch": "next launch in",
@@ -253,7 +249,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "filters": "Filters",
         "skip_full": "skip full",
         "only_open": "open only",
-        "max_players": "max players",
         "pity_on": "on",
         "pity_off": "off",
         "pity_status": "Pity cooldown",
@@ -443,9 +438,7 @@ def _muffin_status(value: Any) -> tuple[str, int]:
 
 def normalize_muffin_feed(data: Any) -> list[Robbery]:
     """Turn the /export/servers payload into one row per open or active robbery."""
-    top: dict[str, Any] = {}
     if isinstance(data, dict):
-        top = data
         data = data.get("servers")
     if not isinstance(data, list):
         return []
@@ -454,8 +447,8 @@ def normalize_muffin_feed(data: Any) -> list[Robbery]:
         if not isinstance(server, dict):
             continue
         info = server.get("ServerInfo") if isinstance(server.get("ServerInfo"), dict) else {}
-        job_id = str(info.get("JobID") or "")
-        robberies = server.get("RobberyData")
+        job_id = str(info.get("JobID") or server.get("jobId") or "")
+        robberies = server.get("Robberies") if isinstance(server.get("Robberies"), dict) else server.get("RobberyData")
         if not job_id or not isinstance(robberies, dict):
             continue
         criminals = _number(info.get("CrimCount"))
@@ -472,7 +465,8 @@ def normalize_muffin_feed(data: Any) -> list[Robbery]:
         for robbery_id, entry in robberies.items():
             entry = entry if isinstance(entry, dict) else {}
             descs = entry.get("Descs") if isinstance(entry.get("Descs"), dict) else {}
-            status, code = _muffin_status(descs.get("Status"))
+            raw_status = entry.get("status") if "status" in entry else descs.get("Status")
+            status, code = _muffin_status(raw_status)
             if code not in (1, 2):
                 continue
             name = str(entry.get("name") or MUFFIN_ROBBERIES.get(str(robbery_id), f"Robbery {robbery_id}"))
@@ -495,6 +489,8 @@ def muffin_request(token: str, server_id: str | None = None) -> Any:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise RuntimeError("muffin_unauthorized" if exc.code in (401, 403) else f"MuffinHook HTTP {exc.code}") from exc
+    except http.client.HTTPException as exc:
+        raise RuntimeError(f"MuffinHook HTTP error: {exc}") from exc
     except ValueError as exc:
         raise RuntimeError(f"MuffinHook: bad JSON ({exc})") from exc
 
@@ -544,7 +540,7 @@ def _clip(text: Any, width: int) -> str:
     if width <= 0:
         return ""
     if _display_width(value) > width:
-        return value[: max(1, width - 1)] + "…"
+        return "…" if width == 1 else value[: width - 1] + "…"
     return value.ljust(width)
 
 
@@ -558,15 +554,58 @@ def _safe_add(screen: Any, y: int, x: int, text: str, attr: int = 0, width: int 
 
 
 def _init_colors() -> dict[str, int]:
-    colors = {"normal": curses.A_NORMAL, "title": curses.A_BOLD, "green": curses.A_BOLD, "yellow": curses.A_BOLD, "red": curses.A_BOLD, "cyan": curses.A_BOLD, "dim": getattr(curses, "A_DIM", curses.A_NORMAL), "selected": curses.A_REVERSE | curses.A_BOLD}
+    dim_fallback = getattr(curses, "A_DIM", curses.A_NORMAL)
+    colors = {
+        "normal": curses.A_NORMAL,
+        "title": curses.A_BOLD,
+        "green": curses.A_NORMAL,
+        "yellow": curses.A_NORMAL,
+        "red": curses.A_NORMAL,
+        "cyan": curses.A_NORMAL,
+        "dim": dim_fallback,
+        "selected": curses.A_REVERSE,
+    }
     if not curses.has_colors():
         return colors
     curses.start_color()
-    curses.use_default_colors()
-    pairs = [(1, curses.COLOR_CYAN), (2, curses.COLOR_GREEN), (3, curses.COLOR_YELLOW), (4, curses.COLOR_RED), (5, curses.COLOR_WHITE)]
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    normal_fg = -1 if bg == -1 else curses.COLOR_WHITE
+
+    # Avoid A_BOLD on basic colors: on Windows (PDCurses/cmd) A_BOLD turns
+    # standard ANSI colors into harsh neon shades (#00FFFF, #00FF00, #FFFF00).
+    if getattr(curses, "COLORS", 0) >= 256:
+        pairs = [(1, 73), (2, 114), (3, 179), (4, 167), (5, normal_fg), (6, 244)]
+        dim_attr = curses.color_pair(6)
+    else:
+        pairs = [
+            (1, curses.COLOR_CYAN),
+            (2, curses.COLOR_GREEN),
+            (3, curses.COLOR_YELLOW),
+            (4, curses.COLOR_RED),
+            (5, normal_fg),
+        ]
+        dim_attr = dim_fallback
+
     for pair, color in pairs:
-        curses.init_pair(pair, color, -1)
-    colors.update({"title": curses.color_pair(1) | curses.A_BOLD, "cyan": curses.color_pair(1) | curses.A_BOLD, "green": curses.color_pair(2) | curses.A_BOLD, "yellow": curses.color_pair(3) | curses.A_BOLD, "red": curses.color_pair(4) | curses.A_BOLD, "normal": curses.color_pair(5)})
+        try:
+            curses.init_pair(pair, color, bg)
+        except curses.error:
+            return colors
+
+    title_attr = curses.color_pair(1) if plat.IS_WINDOWS else (curses.color_pair(1) | curses.A_BOLD)
+    colors.update({
+        "title": title_attr,
+        "cyan": curses.color_pair(1),
+        "green": curses.color_pair(2),
+        "yellow": curses.color_pair(3),
+        "red": curses.color_pair(4),
+        "normal": curses.color_pair(5),
+        "dim": dim_attr,
+    })
     return colors
 
 
@@ -647,7 +686,7 @@ def render_ui(screen: Any, colors: dict[str, int], t: Translator, rows: list[Rob
     panel_y = max(top + 3, height - 9)
     _safe_add(screen, panel_y, 1, "─" * max(1, width - 2), colors["dim"])
     if auto.enabled:
-        if auto.process is not None and auto.process.poll() is None:
+        if auto.process is not None and auto.process.returncode is None:
             elapsed = int(time.monotonic() - auto.started_at)
             auto_text = t("auto_running", marker=auto.marker, launches=auto.launches, elapsed=elapsed, job=auto.current_job)
         else:
@@ -979,6 +1018,7 @@ async def run(args: argparse.Namespace) -> int:
     selected = 0
     filter_text = ""
     message = ""
+    message_until = 0.0
     prompt_mode: str | None = None
     prompt_buffer = ""
     reload_task: asyncio.Task[None] | None = None
@@ -1007,12 +1047,20 @@ async def run(args: argparse.Namespace) -> int:
             await asyncio.sleep(MUFFIN_POLL_SECONDS)
             await fetch_muffin()
 
+    def set_message(text: str) -> None:
+        nonlocal message, message_until
+        message = text
+        message_until = time.monotonic() + MESSAGE_DISPLAY_SECONDS
+
     try:
         curses.noecho()
         curses.cbreak()
         screen.keypad(True)
         screen.nodelay(True)
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         colors = _init_colors()
         render_ui(screen, colors, t, feed, 0, "", False, None, auto, telemetry, "", False)
         await fetch_muffin()
@@ -1030,17 +1078,19 @@ async def run(args: argparse.Namespace) -> int:
             if now - last_client_check >= CLIENT_CHECK_SECONDS:
                 client_running = await asyncio.to_thread(roblox_client_running)
                 last_client_check = now
+            if message and now >= message_until:
+                message = ""
+                dirty = True
             if dirty or now - last_render >= RENDER_INTERVAL_SECONDS:
                 prompt_labels = {"filter": t("filter"), "delay": f"{t('delay')} ({t('seconds')})", "max_players": t("max_players")}
                 render_ui(screen, colors, t, feed, selected, filter_text, connected, last_error, auto, telemetry, message, client_running,
                           prompt_labels.get(prompt_mode or "", ""), prompt_buffer if prompt_mode else None,
                           t("reconnect") if reload_task is not None and not reload_task.done() else "")
-                message = ""
                 dirty = False
                 last_render = now
             if auto.enabled:
                 if auto.process is not None:
-                    if auto.process.poll() is not None:
+                    if await asyncio.to_thread(auto.process.poll) is not None:
                         auto.process = None
                         if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
                             delay = AUTO_RETRY_SECONDS
@@ -1068,7 +1118,7 @@ async def run(args: argparse.Namespace) -> int:
                             uri = await asyncio.to_thread(resolve_join_uri, candidate, muffin_token)
                             if not uri:
                                 raise RuntimeError("no_server_id")
-                            auto.process = launch_sober(uri, require_sober=True)
+                            auto.process = await asyncio.to_thread(launch_sober, uri, True)
                             auto.current_job = candidate.job_id
                             auto.last_job = candidate.job_id
                             auto.started_at = time.monotonic()
@@ -1104,7 +1154,7 @@ async def run(args: argparse.Namespace) -> int:
                             auto.filters.max_players = number
                             auto.filters.player_count = True
                     elif prompt_buffer.strip():
-                        message = t("invalid_number")
+                        set_message(t("invalid_number"))
                     prompt_mode, prompt_buffer = None, ""
                 elif raw_key == "\x1b":
                     prompt_mode, prompt_buffer = None, ""
@@ -1147,7 +1197,7 @@ async def run(args: argparse.Namespace) -> int:
                         auto_refresh_task.cancel()
                         auto_refresh_task = None
                     auto.stop()
-                    message = t("auto_disabled")
+                    set_message(t("auto_disabled"))
                 elif visible:
                     auto.enabled = True
                     auto.marker = visible[selected].marker
@@ -1155,9 +1205,9 @@ async def run(args: argparse.Namespace) -> int:
                     auto.phase = "refreshing"
                     auto.last_error = ""
                     auto.retry_at = 0.0
-                    message = t("auto_enabled", marker=auto.marker)
+                    set_message(t("auto_enabled", marker=auto.marker))
                 else:
-                    message = t("no_selection")
+                    set_message(t("no_selection"))
             elif action == "f":
                 auto.filters.skip_full = not auto.filters.skip_full
             elif action == "o":
@@ -1169,7 +1219,7 @@ async def run(args: argparse.Namespace) -> int:
                     prompt_mode, prompt_buffer = "max_players", str(auto.filters.max_players)
             elif action == "s":
                 screen.nodelay(False)
-                t, restart = await asyncio.to_thread(settings_menu, screen, colors, t, config, config_path, auto)
+                t, restart = settings_menu(screen, colors, t, config, config_path, auto)
                 screen.nodelay(True)
                 language = t.language
                 dirty = True
@@ -1190,11 +1240,11 @@ async def run(args: argparse.Namespace) -> int:
                             await asyncio.to_thread(launch_sober, uri)
                             telemetry.launches += 1
                             telemetry.last_launch = time.time()
-                            message = t("launch_sent", name=row.name)
+                            set_message(t("launch_sent", name=row.name))
                         except (OSError, RuntimeError) as exc:
-                            message = err_text(t, exc)
+                            set_message(err_text(t, exc))
                     else:
-                        message = t("no_server_id")
+                        set_message(t("no_server_id"))
     finally:
         for task in (reload_task, auto_refresh_task, muffin_task):
             if task is not None:
@@ -1214,17 +1264,21 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="JailSpy server tracker TUI")
     parser.add_argument("--version", action="version", version=f"JailSpy {__version__}")
     parser.add_argument("--setup", action="store_true", help="re-run the setup wizard")
+    parser.add_argument("--diagnose", action="store_true", help="print link handlers and Roblox processes (for bug reports) and exit")
     parser.add_argument("--config", default=str(CONFIG_PATH), help="path to the config file")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
-    setup_logging()
+    arguments = parse_args()
+    if arguments.diagnose:
+        print("\n".join(plat.diagnose(__version__)))
+        raise SystemExit(0)
     if curses is None:
         print(Translator("en")("curses_missing"), file=sys.stderr)
         raise SystemExit(1)
+    setup_logging()
     try:
-        arguments = parse_args()
         code = asyncio.run(run(arguments))
         while code == RESTART_EXIT_CODE:
             arguments.setup = False

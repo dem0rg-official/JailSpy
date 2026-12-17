@@ -85,7 +85,7 @@ def _run_quiet(command: list[str]) -> str:
     if IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False, **kwargs)
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=5, check=False, **kwargs)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout
@@ -107,6 +107,10 @@ def close_roblox_clients() -> int:
     if IS_WINDOWS:
         for pid, _ in processes:
             _run_quiet(["taskkill", "/F", "/PID", str(pid)])
+        if processes:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and list_roblox_processes():
+                time.sleep(0.1)
         return len(processes)
     for pid, _ in processes:
         try:
@@ -133,13 +137,23 @@ class WindowsClientWatcher:
     gone (or never appeared within the start grace period).
     """
 
-    def __init__(self, lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes,
+        clock: Callable[[], float] = time.monotonic,
+        ignore_pids: frozenset[int] = frozenset(),
+    ):
         self._lister = lister
         self._clock = clock
+        self._ignore_pids = ignore_pids
         self._started = clock()
         self._last_check = float("-inf")
         self._seen = False
         self._returncode: int | None = None
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
 
     def poll(self) -> int | None:
         if self._returncode is not None:
@@ -148,7 +162,7 @@ class WindowsClientWatcher:
         if now - self._last_check < WINDOWS_POLL_INTERVAL_SECONDS:
             return None
         self._last_check = now
-        if self._lister():
+        if any(pid not in self._ignore_pids for pid, _ in self._lister()):
             self._seen = True
             return None
         if self._seen:
@@ -176,11 +190,12 @@ def launch_client(uri: str, require_sober: bool = False) -> Any:
     """
     if IS_WINDOWS:
         close_roblox_clients()
+        lingering = frozenset(pid for pid, _ in list_roblox_processes())
         try:
             os.startfile(uri)  # type: ignore[attr-defined]  # Windows only
         except OSError as exc:
             raise RuntimeError("no_roblox_handler") from exc
-        return WindowsClientWatcher()
+        return WindowsClientWatcher(ignore_pids=lingering)
     if sober_available():
         command = ["flatpak", "run", "org.vinegarhq.Sober", uri]
     elif require_sober:
@@ -192,3 +207,64 @@ def launch_client(uri: str, require_sober: bool = False) -> Any:
         command = [opener, uri]
     close_roblox_clients()
     return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+PROTOCOL_SCHEMES = ("roblox", "roblox-player")
+DIAGNOSE_NAME_HINTS = ("roblox", "bloxstrap", "fishstrap", "voidstrap")
+
+
+def classify_handler(command: str | None) -> str:
+    """Name the client that owns a protocol handler command line."""
+    if not command:
+        return "not registered"
+    lowered = command.casefold()
+    for name in ("bloxstrap", "fishstrap", "voidstrap"):
+        if name in lowered:
+            return name
+    return "roblox" if "roblox" in lowered else "unknown"
+
+
+def registry_handler(scheme: str) -> str | None:
+    """Read the `shell\\open\\command` of a URL protocol. Windows only."""
+    if not IS_WINDOWS:
+        return None
+    import winreg  # noqa: PLC0415  (Windows only)
+
+    subkey = rf"Software\Classes\{scheme}\shell\open\command"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_CLASSES_ROOT):
+        try:
+            with winreg.OpenKey(hive, subkey if hive == winreg.HKEY_CURRENT_USER else rf"{scheme}\shell\open\command") as key:
+                value, _ = winreg.QueryValueEx(key, "")
+                return str(value)
+        except OSError:
+            continue
+    return None
+
+
+def parse_tasklist_names(output: str, hints: tuple[str, ...] = DIAGNOSE_NAME_HINTS) -> list[tuple[int, str]]:
+    """Every process from `tasklist /FO CSV /NH` whose image name contains one of the hints."""
+    rows: list[tuple[int, str]] = []
+    for record in csv.reader(io.StringIO(output)):
+        if len(record) >= 2 and any(hint in record[0].casefold() for hint in hints):
+            try:
+                rows.append((int(record[1]), record[0]))
+            except ValueError:
+                continue
+    return rows
+
+
+def diagnose(version: str, handler_reader: Callable[[str], str | None] = registry_handler, tasklist_output: str | None = None) -> list[str]:
+    """Human-readable report for bug reports: OS, link handlers, Roblox/Bloxstrap processes."""
+    lines = [f"JailSpy {version}", f"platform: {sys.platform}, python {sys.version.split()[0]}"]
+    if not IS_WINDOWS:
+        lines.append("Link handlers and process names are only inspected on Windows.")
+        return lines
+    for scheme in PROTOCOL_SCHEMES:
+        command = handler_reader(scheme)
+        lines.append(f"{scheme}://  ->  {classify_handler(command)}")
+        lines.append(f"    {command or '-'}")
+    output = tasklist_output if tasklist_output is not None else _run_quiet(["tasklist", "/FO", "CSV", "/NH"])
+    found = parse_tasklist_names(output)
+    lines.append("running processes: " + (", ".join(f"{name} ({pid})" for pid, name in found) if found else "none"))
+    lines.append("Start a Roblox game, run this again while it is open, and send both outputs.")
+    return lines
