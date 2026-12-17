@@ -4,7 +4,7 @@
 
 JailSpy is a terminal (TUI) tracker for active Roblox Jailbreak robberies. It reads the live feed from [MuffinHook](https://www.muffinhook.site), shows the servers in a table, and can join them through Sober or `xdg-open`. An optional auto-join loop keeps relaunching the client on fresh servers.
 
-Current version: **0.3.1b** (beta) (`./Linux.sh --version`). Interface languages: English and Russian, changed in the settings menu (`S`).
+Current version: **0.3.2b** (beta) (`./Linux.sh --version`). Interface languages: English and Russian, changed in the settings menu (`S`).
 
 ## Requirements
 

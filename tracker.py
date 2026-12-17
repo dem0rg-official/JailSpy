@@ -43,7 +43,7 @@ def setup_logging() -> None:
     log.setLevel(logging.INFO)
 
 
-__version__ = "0.3.1b"
+__version__ = "0.3.2b"
 ROBLOX_PLACE_ID = "606849621"
 MUFFIN_API = "https://api.muffinhook.site"
 MUFFIN_TOKEN_PATH = DATA_DIR / "muffinhook-token"
