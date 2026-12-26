@@ -32,18 +32,24 @@ except ImportError:  # Windows without the windows-curses package
 
 DATA_DIR, CONFIG_DIR = plat.app_dirs()
 LOG_PATH = DATA_DIR / "jailspy.log"
+LATEST_LOG_PATH = Path(__file__).resolve().parent / "latest.log"
 log = logging.getLogger("jailspy")
 
 
 def setup_logging() -> None:
+    formatter = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    log.addHandler(handler)
+    for path, mode in ((LOG_PATH, "a"), (LATEST_LOG_PATH, "w")):
+        try:
+            handler = logging.FileHandler(path, mode=mode, encoding="utf-8")
+        except OSError:
+            continue
+        handler.setFormatter(formatter)
+        log.addHandler(handler)
     log.setLevel(logging.INFO)
 
 
-__version__ = "0.3.4b"
+__version__ = "0.3.5b"
 ROBLOX_PLACE_ID = "606849621"
 MUFFIN_API = "https://api.muffinhook.site"
 MUFFIN_TOKEN_PATH = DATA_DIR / "muffinhook-token"
@@ -1019,7 +1025,11 @@ async def run(args: argparse.Namespace) -> int:
     config = run_setup(force=args.setup, config_path=config_path)
     language = str(config.get("language", "ru"))
     t = Translator(language)
-    log.info("start")
+    log.info("start JailSpy %s platform=%s python=%s", __version__, sys.platform, sys.version.split()[0])
+    if plat.IS_WINDOWS:
+        for line in plat.diagnose(__version__):
+            log.info("diag: %s", line)
+        log.info("diag: %s", plat.snapshot_windows_state())
     if not has_session():
         with tui_screen() as (setup_screen, setup_colors):
             token_result = tui_token_step(setup_screen, setup_colors, t, False)
@@ -1109,7 +1119,10 @@ async def run(args: argparse.Namespace) -> int:
                 selected = max(0, min(selected, max(0, len(visible) - 1)))
                 now = time.monotonic()
                 if now - last_client_check >= CLIENT_CHECK_SECONDS:
-                    client_running = await asyncio.to_thread(roblox_client_running)
+                    new_running = await asyncio.to_thread(roblox_client_running)
+                    if new_running != client_running:
+                        log.info("client_running changed: %s -> %s %s", client_running, new_running, await asyncio.to_thread(plat.snapshot_windows_state) if plat.IS_WINDOWS else "")
+                    client_running = new_running
                     last_client_check = now
                 if message and now >= message_until:
                     message = ""
@@ -1123,7 +1136,9 @@ async def run(args: argparse.Namespace) -> int:
                     last_render = now
                 if auto.enabled:
                     if auto.process is not None:
-                        if await asyncio.to_thread(auto.process.poll) is not None:
+                        exit_code = await asyncio.to_thread(auto.process.poll)
+                        if exit_code is not None:
+                            log.info("auto: process exited code=%s elapsed=%.1fs", exit_code, time.monotonic() - auto.started_at)
                             auto.process = None
                             if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
                                 delay = AUTO_RETRY_SECONDS
@@ -1152,6 +1167,7 @@ async def run(args: argparse.Namespace) -> int:
                                 if not uri:
                                     raise RuntimeError("no_server_id")
                                 auto.process = await asyncio.to_thread(launch_sober, uri, True)
+                                log.info("auto: launched marker=%s job=%s launch=#%d", auto.marker, candidate.job_id, auto.launches + 1)
                                 auto.current_job = candidate.job_id
                                 auto.last_job = candidate.job_id
                                 auto.started_at = time.monotonic()
@@ -1275,6 +1291,7 @@ async def run(args: argparse.Namespace) -> int:
                                 if not uri:
                                     raise RuntimeError("no_server_id")
                                 await asyncio.to_thread(launch_sober, uri)
+                                log.info("manual: launched name=%s job=%s", row.name, row.job_id)
                                 telemetry.launches += 1
                                 telemetry.last_launch = time.time()
                                 set_message(t("launch_sent", name=row.name))

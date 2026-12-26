@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
+import logging
 import os
 import shutil
 import signal
@@ -17,6 +18,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
+
+log = logging.getLogger("jailspy.platform")
 
 IS_WINDOWS = sys.platform == "win32"
 LAUNCHER = "Windows.bat" if IS_WINDOWS else "./Linux.sh"
@@ -166,6 +169,71 @@ def list_active_roblox_processes(
     return [(pid, name) for pid, name in processes if pid in visible]
 
 
+def describe_roblox_windows(target_pids: set[int]) -> list[str]:
+    """Return diagnostic strings for all top-level windows owned by target_pids. Windows only."""
+    if not IS_WINDOWS or not target_pids:
+        return []
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    details: list[str] = []
+
+    def callback(hwnd: int, _lparam: int) -> bool:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) not in target_pids:
+            return True
+        vis = bool(user32.IsWindowVisible(hwnd))
+        iconic = bool(user32.IsIconic(hwnd))
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        details.append(f"pid={pid.value} vis={int(vis)} iconic={int(iconic)} size={w}x{h} title={title!r}")
+        return True
+
+    try:
+        user32.EnumWindows(wnd_enum_proc(callback), 0)
+    except OSError:
+        return []
+    return details
+
+
+def snapshot_windows_state() -> str:
+    """Compact diagnostic line of all Roblox/bootstrapper processes and their windows (Windows only)."""
+    if not IS_WINDOWS:
+        return ""
+    raw = _run_quiet(["tasklist", "/FO", "CSV", "/NH"]) or ""
+    found = parse_tasklist_names(raw)
+    pids = {pid for pid, _ in found}
+    proc_str = ", ".join(f"{name}({pid})" for pid, name in found) if found else "none"
+    win_str = "; ".join(describe_roblox_windows(pids)) if pids else "none"
+    return f"procs=[{proc_str}] windows=[{win_str}]"
+
+
 def roblox_client_running() -> bool:
     return bool(list_active_roblox_processes())
 
@@ -174,12 +242,17 @@ def close_roblox_clients() -> int:
     """Ask running Roblox clients to exit, then force-kill the ones that stay. Returns how many were found."""
     processes = list_roblox_processes()
     if IS_WINDOWS:
+        if processes:
+            log.info("close_roblox_clients(win): killing %s", processes)
         for pid, _ in processes:
-            _run_quiet(["taskkill", "/F", "/T", "/PID", str(pid)])
+            out = _run_quiet(["taskkill", "/F", "/T", "/PID", str(pid)])
+            log.info("taskkill pid=%s out=%r", pid, (out or "").strip())
         if processes:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and list_roblox_processes():
                 time.sleep(0.1)
+            remaining = list_roblox_processes()
+            log.info("close_roblox_clients(win): remaining=%s %s", remaining, snapshot_windows_state())
         return len(processes)
     for pid, _ in processes:
         try:
@@ -223,6 +296,7 @@ class WindowsClientWatcher:
         self._last_check = float("-inf")
         self._seen = False
         self._missing_since: float | None = None
+        self._last_snapshot: tuple[int, ...] | None = None
         self._returncode: int | None = None
 
     @property
@@ -238,21 +312,33 @@ class WindowsClientWatcher:
         self._last_check = now
         procs = self._lister()
         if procs is None:
+            log.warning("watcher: process query returned None (timeout/error)")
             return None
-        if any(pid not in self._ignore_pids for pid, _ in procs):
+        active_pids = tuple(sorted(pid for pid, _ in procs if pid not in self._ignore_pids))
+        if active_pids != self._last_snapshot:
+            self._last_snapshot = active_pids
+            log.info("watcher: active_pids=%s seen=%s %s", list(active_pids), self._seen, snapshot_windows_state())
+        if active_pids:
+            if not self._seen:
+                log.info("watcher: client appeared after %.1fs pids=%s", now - self._started, list(active_pids))
+            elif self._missing_since is not None:
+                log.info("watcher: client reappeared after %.1fs absence", now - self._missing_since)
             self._seen = True
             self._missing_since = None
             return None
         if self._seen:
             if self._missing_since is None:
                 self._missing_since = now
+                log.info("watcher: active window disappeared, starting %.1fs grace %s", self._missing_grace, snapshot_windows_state())
                 return None
             if now - self._missing_since < self._missing_grace:
                 return None
+            log.info("watcher: exit confirmed after %.1fs grace, running cleanup", now - self._missing_since)
             if self._on_exit is not None:
                 self._on_exit()
             self._returncode = 0
         elif now - self._started > WINDOWS_START_GRACE_SECONDS:
+            log.warning("watcher: start grace (%.0fs) expired without active window %s", WINDOWS_START_GRACE_SECONDS, snapshot_windows_state())
             self._returncode = 1
         return self._returncode
 
@@ -276,9 +362,11 @@ def launch_client(uri: str, require_sober: bool = False) -> Any:
     if IS_WINDOWS:
         close_roblox_clients()
         lingering = frozenset(pid for pid, _ in list_roblox_processes())
+        log.info("launch_client(win): starting uri (lingering=%s)", sorted(lingering))
         try:
             os.startfile(uri)  # type: ignore[attr-defined]  # Windows only
         except OSError as exc:
+            log.error("launch_client(win): os.startfile failed: %s", exc)
             raise RuntimeError("no_roblox_handler") from exc
         return WindowsClientWatcher(ignore_pids=lingering, on_exit=close_roblox_clients)
     if sober_available():
