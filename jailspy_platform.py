@@ -23,7 +23,8 @@ LAUNCHER = "Windows.bat" if IS_WINDOWS else "./Linux.sh"
 
 LINUX_CLIENT_NAMES = frozenset({"sober", "robloxplayerbeta", "robloxplayer", "roblox"})
 WINDOWS_CLIENT_NAMES = frozenset({"robloxplayerbeta.exe"})
-WINDOWS_START_GRACE_SECONDS = 45.0
+WINDOWS_START_GRACE_SECONDS = 55.0
+WINDOWS_MISSING_GRACE_SECONDS = 6.0
 WINDOWS_POLL_INTERVAL_SECONDS = 2.0
 
 
@@ -81,25 +82,31 @@ def parse_tasklist(output: str, own_pid: int = -1) -> list[tuple[int, str]]:
     return rows
 
 
-def _run_quiet(command: list[str]) -> str:
+def _run_quiet(command: list[str]) -> str | None:
     kwargs: dict[str, Any] = {}
     if IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=5, check=False, **kwargs)
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=10, check=False, **kwargs)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
     return result.stdout
 
 
-def list_roblox_processes() -> list[tuple[int, str]]:
+def _query_roblox_processes() -> list[tuple[int, str]] | None:
     if IS_WINDOWS:
-        return parse_tasklist(_run_quiet(["tasklist", "/FO", "CSV", "/NH"]), os.getpid())
-    return parse_ps(_run_quiet(["ps", "-eo", "pid=,comm="]), os.getpid())
+        output = _run_quiet(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq RobloxPlayerBeta.exe"])
+        return None if output is None else parse_tasklist(output, os.getpid())
+    output = _run_quiet(["ps", "-eo", "pid=,comm="])
+    return None if output is None else parse_ps(output, os.getpid())
+
+
+def list_roblox_processes() -> list[tuple[int, str]]:
+    return _query_roblox_processes() or []
 
 
 def visible_roblox_pids() -> set[int]:
-    """Return PIDs owning a visible top-level Roblox window. Windows only."""
+    """Return PIDs owning a visible top-level window (with a title). Windows only."""
     if not IS_WINDOWS:
         return set()
     import ctypes  # noqa: PLC0415
@@ -119,6 +126,7 @@ def visible_roblox_pids() -> set[int]:
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
     pids: set[int] = set()
+    ignored_titles = {"msctfime ui", "default ime"}
 
     def callback(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
@@ -128,7 +136,8 @@ def visible_roblox_pids() -> set[int]:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
-        if "roblox" in buf.value.casefold():
+        title = buf.value.strip().casefold()
+        if title and title not in ignored_titles:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if pid.value:
@@ -143,12 +152,15 @@ def visible_roblox_pids() -> set[int]:
 
 
 def list_active_roblox_processes(
-    lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes,
+    lister: Callable[[], list[tuple[int, str]] | None] = _query_roblox_processes,
     visible_pids_fn: Callable[[], set[int]] = visible_roblox_pids,
-) -> list[tuple[int, str]]:
-    """Return Roblox client processes that have an active game window (excludes Windows tray/background)."""
+) -> list[tuple[int, str]] | None:
+    """Return Roblox client processes that have an active game window (excludes Windows tray/background).
+
+    Returns None if the process query itself failed/timed out.
+    """
     processes = lister()
-    if not IS_WINDOWS or not processes:
+    if processes is None or not IS_WINDOWS or not processes:
         return processes
     visible = visible_pids_fn()
     return [(pid, name) for pid, name in processes if pid in visible]
@@ -196,18 +208,21 @@ class WindowsClientWatcher:
 
     def __init__(
         self,
-        lister: Callable[[], list[tuple[int, str]]] = list_active_roblox_processes,
+        lister: Callable[[], list[tuple[int, str]] | None] = list_active_roblox_processes,
         clock: Callable[[], float] = time.monotonic,
         ignore_pids: frozenset[int] = frozenset(),
         on_exit: Callable[[], Any] | None = None,
+        missing_grace: float = WINDOWS_MISSING_GRACE_SECONDS,
     ):
         self._lister = lister
         self._clock = clock
         self._ignore_pids = ignore_pids
         self._on_exit = on_exit
+        self._missing_grace = missing_grace
         self._started = clock()
         self._last_check = float("-inf")
         self._seen = False
+        self._missing_since: float | None = None
         self._returncode: int | None = None
 
     @property
@@ -221,10 +236,19 @@ class WindowsClientWatcher:
         if now - self._last_check < WINDOWS_POLL_INTERVAL_SECONDS:
             return None
         self._last_check = now
-        if any(pid not in self._ignore_pids for pid, _ in self._lister()):
+        procs = self._lister()
+        if procs is None:
+            return None
+        if any(pid not in self._ignore_pids for pid, _ in procs):
             self._seen = True
+            self._missing_since = None
             return None
         if self._seen:
+            if self._missing_since is None:
+                self._missing_since = now
+                return None
+            if now - self._missing_since < self._missing_grace:
+                return None
             if self._on_exit is not None:
                 self._on_exit()
             self._returncode = 0
@@ -359,7 +383,7 @@ def diagnose(version: str, handler_reader: Callable[[str], str | None] = registr
         command = handler_reader(scheme)
         lines.append(f"{scheme}://  ->  {classify_handler(command)}")
         lines.append(f"    {command or '-'}")
-    output = tasklist_output if tasklist_output is not None else _run_quiet(["tasklist", "/FO", "CSV", "/NH"])
+    output = tasklist_output if tasklist_output is not None else (_run_quiet(["tasklist", "/FO", "CSV", "/NH"]) or "")
     found = parse_tasklist_names(output)
     lines.append("running processes: " + (", ".join(f"{name} ({pid})" for pid, name in found) if found else "none"))
     lines.append("Start a Roblox game, run this again while it is open, and send both outputs.")

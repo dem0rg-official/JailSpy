@@ -164,8 +164,10 @@ def test_windows_watcher_follows_client_lifecycle():
     now[0] = 10; procs.append((1, "RobloxPlayerBeta.exe"))
     assert watcher.poll() is None                 # running
     now[0] = 20; procs.clear()
-    assert watcher.poll() == 0                    # closed
-    now[0] = 30; procs.append((2, "x"))
+    assert watcher.poll() is None                 # first miss starts grace timer
+    now[0] = 20 + plat.WINDOWS_MISSING_GRACE_SECONDS
+    assert watcher.poll() == 0                    # confirmed closed
+    now[0] = 40; procs.append((2, "x"))
     assert watcher.poll() == 0                    # stays finished
 
 
@@ -208,6 +210,8 @@ def test_windows_watcher_ignores_lingering_old_pid():
     now[0] = 10; procs.append((100, "RobloxPlayerBeta.exe"))
     assert watcher.poll() is None and watcher.returncode is None   # new pid seen
     now[0] = 15; procs.clear()
+    assert watcher.poll() is None and watcher.returncode is None   # debounce grace
+    now[0] = 15 + plat.WINDOWS_MISSING_GRACE_SECONDS
     assert watcher.poll() == 0 and watcher.returncode == 0         # new pid exited
 
 
@@ -271,8 +275,28 @@ def test_windows_watcher_calls_on_exit_for_tray_cleanup():
     watcher = plat.WindowsClientWatcher(lambda: list(procs), lambda: now[0], on_exit=lambda: cleaned.append(True))
     assert watcher.poll() is None
     now[0] = 5; procs.clear()
+    assert watcher.poll() is None and cleaned == []
+    now[0] = 5 + plat.WINDOWS_MISSING_GRACE_SECONDS
     assert watcher.poll() == 0
     assert cleaned == [True]
+
+
+def test_windows_watcher_survives_transient_miss_and_timeout():
+    import jailspy_platform as plat
+    now = [0.0]
+    state: list = [[(10, "RobloxPlayerBeta.exe")]]
+    cleaned = []
+    watcher = plat.WindowsClientWatcher(lambda: state[0], lambda: now[0], on_exit=lambda: cleaned.append(True))
+    assert watcher.poll() is None
+    # Transient tasklist timeout (None) must not kill or exit
+    now[0] = 5; state[0] = None
+    assert watcher.poll() is None
+    # Brief window recreation/teleport (< missing_grace) must not kill or exit
+    now[0] = 10; state[0] = []
+    assert watcher.poll() is None
+    now[0] = 13; state[0] = [(10, "RobloxPlayerBeta.exe")]
+    assert watcher.poll() is None
+    assert cleaned == [] and watcher.returncode is None
 
 
 def test_consume_escape_sequence_distinguishes_mouse_from_esc():
