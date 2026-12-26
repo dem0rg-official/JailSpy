@@ -6,6 +6,7 @@ output, but they have not been run on a real Windows machine yet.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import os
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 IS_WINDOWS = sys.platform == "win32"
 LAUNCHER = "Windows.bat" if IS_WINDOWS else "./Linux.sh"
@@ -97,8 +98,64 @@ def list_roblox_processes() -> list[tuple[int, str]]:
     return parse_ps(_run_quiet(["ps", "-eo", "pid=,comm="]), os.getpid())
 
 
+def visible_roblox_pids() -> set[int]:
+    """Return PIDs owning a visible top-level Roblox window. Windows only."""
+    if not IS_WINDOWS:
+        return set()
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    pids: set[int] = set()
+
+    def callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        if "roblox" in buf.value.casefold():
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                pids.add(int(pid.value))
+        return True
+
+    try:
+        user32.EnumWindows(wnd_enum_proc(callback), 0)
+    except OSError:
+        return set()
+    return pids
+
+
+def list_active_roblox_processes(
+    lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes,
+    visible_pids_fn: Callable[[], set[int]] = visible_roblox_pids,
+) -> list[tuple[int, str]]:
+    """Return Roblox client processes that have an active game window (excludes Windows tray/background)."""
+    processes = lister()
+    if not IS_WINDOWS or not processes:
+        return processes
+    visible = visible_pids_fn()
+    return [(pid, name) for pid, name in processes if pid in visible]
+
+
 def roblox_client_running() -> bool:
-    return bool(list_roblox_processes())
+    return bool(list_active_roblox_processes())
 
 
 def close_roblox_clients() -> int:
@@ -106,7 +163,7 @@ def close_roblox_clients() -> int:
     processes = list_roblox_processes()
     if IS_WINDOWS:
         for pid, _ in processes:
-            _run_quiet(["taskkill", "/F", "/PID", str(pid)])
+            _run_quiet(["taskkill", "/F", "/T", "/PID", str(pid)])
         if processes:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and list_roblox_processes():
@@ -139,13 +196,15 @@ class WindowsClientWatcher:
 
     def __init__(
         self,
-        lister: Callable[[], list[tuple[int, str]]] = list_roblox_processes,
+        lister: Callable[[], list[tuple[int, str]]] = list_active_roblox_processes,
         clock: Callable[[], float] = time.monotonic,
         ignore_pids: frozenset[int] = frozenset(),
+        on_exit: Callable[[], Any] | None = None,
     ):
         self._lister = lister
         self._clock = clock
         self._ignore_pids = ignore_pids
+        self._on_exit = on_exit
         self._started = clock()
         self._last_check = float("-inf")
         self._seen = False
@@ -166,6 +225,8 @@ class WindowsClientWatcher:
             self._seen = True
             return None
         if self._seen:
+            if self._on_exit is not None:
+                self._on_exit()
             self._returncode = 0
         elif now - self._started > WINDOWS_START_GRACE_SECONDS:
             self._returncode = 1
@@ -195,7 +256,7 @@ def launch_client(uri: str, require_sober: bool = False) -> Any:
             os.startfile(uri)  # type: ignore[attr-defined]  # Windows only
         except OSError as exc:
             raise RuntimeError("no_roblox_handler") from exc
-        return WindowsClientWatcher(ignore_pids=lingering)
+        return WindowsClientWatcher(ignore_pids=lingering, on_exit=close_roblox_clients)
     if sober_available():
         command = ["flatpak", "run", "org.vinegarhq.Sober", uri]
     elif require_sober:
@@ -207,6 +268,41 @@ def launch_client(uri: str, require_sober: bool = False) -> Any:
         command = [opener, uri]
     close_roblox_clients()
     return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@contextlib.contextmanager
+def configure_console() -> Iterator[None]:
+    """Disable Windows QuickEdit and console mouse input so clicking/holding LMB never freezes or closes the TUI."""
+    if not IS_WINDOWS:
+        yield
+        return
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    STD_INPUT_HANDLE = -10
+    ENABLE_MOUSE_INPUT = 0x0010
+    ENABLE_QUICK_EDIT_MODE = 0x0040
+    ENABLE_EXTENDED_FLAGS = 0x0080
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetConsoleMode.restype = wintypes.BOOL
+    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetConsoleMode.restype = wintypes.BOOL
+
+    handle = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+    old_mode = wintypes.DWORD()
+    saved = bool(handle) and bool(kernel32.GetConsoleMode(handle, ctypes.byref(old_mode)))
+    if saved:
+        new_mode = (old_mode.value & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT)) | ENABLE_EXTENDED_FLAGS
+        kernel32.SetConsoleMode(handle, new_mode)
+    try:
+        yield
+    finally:
+        if saved:
+            kernel32.SetConsoleMode(handle, old_mode.value)
 
 
 PROTOCOL_SCHEMES = ("roblox", "roblox-player")

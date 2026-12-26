@@ -253,3 +253,50 @@ def test_normalize_muffin_feed_new_robberies_schema():
         ("Rising Bank", 1, "job-new-1", 3),
         ("Jewelry Store", 2, "job-new-1", 3),
     ]
+
+
+def test_windows_active_processes_filter_tray_only(monkeypatch):
+    import jailspy_platform as plat
+    monkeypatch.setattr(plat, "IS_WINDOWS", True)
+    procs = [(100, "RobloxPlayerBeta.exe"), (200, "RobloxPlayerBeta.exe")]
+    assert plat.list_active_roblox_processes(lambda: procs, lambda: {200}) == [(200, "RobloxPlayerBeta.exe")]
+    assert plat.list_active_roblox_processes(lambda: procs, lambda: set()) == []
+
+
+def test_windows_watcher_calls_on_exit_for_tray_cleanup():
+    import jailspy_platform as plat
+    now = [0.0]
+    procs = [(10, "RobloxPlayerBeta.exe")]
+    cleaned = []
+    watcher = plat.WindowsClientWatcher(lambda: list(procs), lambda: now[0], on_exit=lambda: cleaned.append(True))
+    assert watcher.poll() is None
+    now[0] = 5; procs.clear()
+    assert watcher.poll() == 0
+    assert cleaned == [True]
+
+
+def test_consume_escape_sequence_distinguishes_mouse_from_esc():
+    import curses
+
+    class FakeScreen:
+        def __init__(self, keys):
+            self.keys = list(keys)
+            self.nodelay_calls = []
+
+        def nodelay(self, flag):
+            self.nodelay_calls.append(flag)
+
+        def get_wch(self):
+            if not self.keys:
+                raise curses.error("no input")
+            return self.keys.pop(0)
+
+    # Standalone Esc -> False
+    s_esc = FakeScreen([])
+    assert tracker._consume_escape_sequence(s_esc, restore_blocking=True) is False
+    assert s_esc.nodelay_calls == [True, False]
+
+    # Mouse / CSI sequence after \x1b -> True and fully drained
+    s_mouse = FakeScreen(list("[<0;12;5M"))
+    assert tracker._consume_escape_sequence(s_mouse, restore_blocking=False) is True
+    assert s_mouse.keys == []

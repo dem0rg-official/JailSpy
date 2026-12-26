@@ -43,7 +43,7 @@ def setup_logging() -> None:
     log.setLevel(logging.INFO)
 
 
-__version__ = "0.3.2b"
+__version__ = "0.3.3b"
 ROBLOX_PLACE_ID = "606849621"
 MUFFIN_API = "https://api.muffinhook.site"
 MUFFIN_TOKEN_PATH = DATA_DIR / "muffinhook-token"
@@ -754,6 +754,32 @@ def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> None:
 
 # ---------------------------------------------------------------- TUI screens
 
+def _disable_mouse() -> None:
+    if hasattr(curses, "mousemask"):
+        try:
+            curses.mousemask(0)
+        except curses.error:
+            pass
+
+
+def _consume_escape_sequence(screen: Any, restore_blocking: bool) -> bool:
+    """Return True if `\x1b` started a multi-char escape sequence (e.g. mouse/focus), draining it."""
+    if restore_blocking:
+        screen.nodelay(True)
+    saw_extra = False
+    try:
+        while True:
+            try:
+                screen.get_wch()
+                saw_extra = True
+            except curses.error:
+                break
+    finally:
+        if restore_blocking:
+            screen.nodelay(False)
+    return saw_extra
+
+
 @contextlib.contextmanager
 def tui_screen() -> Any:
     """Own the terminal for the setup wizard and for token prompts outside the dashboard."""
@@ -767,11 +793,13 @@ def tui_screen() -> Any:
         curses.noecho()
         curses.cbreak()
         screen.keypad(True)
+        _disable_mouse()
         try:
             curses.curs_set(0)
         except curses.error:
             pass
-        yield screen, _init_colors()
+        with plat.configure_console():
+            yield screen, _init_colors()
     finally:
         try:
             curses.nocbreak()
@@ -830,7 +858,8 @@ def tui_choice(screen: Any, colors: dict[str, int], t: Translator, title: str, o
         elif key in ("\n", "\r", curses.KEY_ENTER):
             return index
         elif key == "\x1b":
-            return None
+            if not _consume_escape_sequence(screen, restore_blocking=True):
+                return None
         elif isinstance(key, str) and key.isdigit() and 1 <= int(key) <= len(options):
             index = int(key) - 1
 
@@ -859,7 +888,9 @@ def tui_input(screen: Any, colors: dict[str, int], t: Translator, title: str, la
         if key in ("\n", "\r", curses.KEY_ENTER):
             return buffer.strip().strip('"\'')
         if key == "\x1b":
-            return None
+            if not _consume_escape_sequence(screen, restore_blocking=True):
+                return None
+            continue
         if key in ("\x7f", "\b", curses.KEY_BACKSPACE):
             buffer = buffer[:-1]
         elif isinstance(key, str) and key.isprintable() and len(buffer) < 4096:
@@ -1057,194 +1088,200 @@ async def run(args: argparse.Namespace) -> int:
         curses.cbreak()
         screen.keypad(True)
         screen.nodelay(True)
+        _disable_mouse()
         try:
             curses.curs_set(0)
         except curses.error:
             pass
-        colors = _init_colors()
-        render_ui(screen, colors, t, feed, 0, "", False, None, auto, telemetry, "", False)
-        await fetch_muffin()
-        muffin_task = asyncio.create_task(muffin_poller())
-        dirty = True
-        last_render = 0.0
-        last_client_check = -CLIENT_CHECK_SECONDS
-        client_running = False
-        log.info("first fetch done: connected=%s feed=%d", connected, len(feed))
-
-        while True:
-            visible = filtered_rows(feed, filter_text)
-            selected = max(0, min(selected, max(0, len(visible) - 1)))
-            now = time.monotonic()
-            if now - last_client_check >= CLIENT_CHECK_SECONDS:
-                client_running = await asyncio.to_thread(roblox_client_running)
-                last_client_check = now
-            if message and now >= message_until:
-                message = ""
-                dirty = True
-            if dirty or now - last_render >= RENDER_INTERVAL_SECONDS:
-                prompt_labels = {"filter": t("filter"), "delay": f"{t('delay')} ({t('seconds')})", "max_players": t("max_players")}
-                render_ui(screen, colors, t, feed, selected, filter_text, connected, last_error, auto, telemetry, message, client_running,
-                          prompt_labels.get(prompt_mode or "", ""), prompt_buffer if prompt_mode else None,
-                          t("reconnect") if reload_task is not None and not reload_task.done() else "")
-                dirty = False
-                last_render = now
-            if auto.enabled:
-                if auto.process is not None:
-                    if await asyncio.to_thread(auto.process.poll) is not None:
-                        auto.process = None
-                        if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
-                            delay = AUTO_RETRY_SECONDS
-                            auto.phase = "early_exit"
-                            log.info("client closed after %.0fs (<%ds), relaunching without pity", time.monotonic() - auto.started_at, EARLY_EXIT_SECONDS)
-                        else:
-                            delay = auto.pity_delay if auto.pity_enabled else AUTO_RETRY_SECONDS
-                            auto.phase = "process_done"
-                        auto.retry_at = time.monotonic() + delay
-                elif auto_refresh_task is None and time.monotonic() >= auto.retry_at:
-                    auto_refresh_seq = frame_seq
-                    auto.phase = "refreshing"
-                    auto_refresh_task = asyncio.create_task(fetch_muffin())
-                elif auto_refresh_task is not None and auto_refresh_task.done():
-                    auto_refresh_task = None
-                    candidate = latest_for_marker(feed, auto.marker, auto.filters, auto.last_job) if frame_seq != auto_refresh_seq else None
-                    if candidate is None:
-                        auto.phase = "no_candidate"
-                        auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
-                    elif not candidate.joinable:
-                        auto.phase = "no_server_id"
-                        auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
-                    else:
-                        try:
-                            uri = await asyncio.to_thread(resolve_join_uri, candidate, muffin_token)
-                            if not uri:
-                                raise RuntimeError("no_server_id")
-                            auto.process = await asyncio.to_thread(launch_sober, uri, True)
-                            auto.current_job = candidate.job_id
-                            auto.last_job = candidate.job_id
-                            auto.started_at = time.monotonic()
-                            auto.launches += 1
-                            telemetry.launches += 1
-                            telemetry.last_launch = time.time()
-                            auto.phase = "waiting_process"
-                            auto.last_error = ""
-                        except (OSError, RuntimeError) as exc:
-                            auto.last_error = str(exc)
-                            auto.phase = "error"
-                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
-
-            try:
-                raw_key = screen.get_wch()
-            except curses.error:
-                await asyncio.sleep(INPUT_POLL_SECONDS)
-                continue
+        with plat.configure_console():
+            colors = _init_colors()
+            render_ui(screen, colors, t, feed, 0, "", False, None, auto, telemetry, "", False)
+            await fetch_muffin()
+            muffin_task = asyncio.create_task(muffin_poller())
             dirty = True
+            last_render = 0.0
+            last_client_check = -CLIENT_CHECK_SECONDS
+            client_running = False
+            log.info("first fetch done: connected=%s feed=%d", connected, len(feed))
 
-            if prompt_mode is not None:
-                if raw_key in ("\n", "\r", curses.KEY_ENTER):
-                    if prompt_mode == "filter":
-                        filter_text = prompt_buffer.strip()
-                        selected = 0
-                    elif prompt_buffer.strip().isdigit():
-                        number = int(prompt_buffer.strip())
-                        if prompt_mode == "delay":
-                            auto.pity_delay = float(number)
-                            config["pity_delay"] = auto.pity_delay
-                            save_config(config, config_path)
-                        elif prompt_mode == "max_players":
-                            auto.filters.max_players = number
-                            auto.filters.player_count = True
-                    elif prompt_buffer.strip():
-                        set_message(t("invalid_number"))
-                    prompt_mode, prompt_buffer = None, ""
-                elif raw_key == "\x1b":
-                    prompt_mode, prompt_buffer = None, ""
-                elif raw_key in ("\x7f", "\b", curses.KEY_BACKSPACE):
-                    prompt_buffer = prompt_buffer[:-1]
-                elif isinstance(raw_key, str) and raw_key.isprintable() and len(prompt_buffer) < 40:
-                    prompt_buffer += raw_key
-                continue
-
-            if raw_key == curses.KEY_UP:
-                action = "up"
-            elif raw_key == curses.KEY_DOWN:
-                action = "down"
-            elif raw_key in ("\n", "\r", curses.KEY_ENTER):
-                action = "enter"
-            elif raw_key == "\x1b":
-                action = "q"
-            elif isinstance(raw_key, str):
-                action = normalize_key(raw_key)
-            else:
-                action = ""
-
-            if action == "q":
-                break
-            if action in ("up", "k"):
-                selected = max(0, selected - 1)
-            elif action in ("down", "j"):
-                selected = min(max(0, len(visible) - 1), selected + 1)
-            elif action == "/":
-                prompt_mode, prompt_buffer = "filter", filter_text
-            elif action == "c":
-                filter_text = ""
-                selected = 0
-            elif action == "r":
-                if reload_task is None or reload_task.done():
-                    reload_task = asyncio.create_task(fetch_muffin())
-            elif action == "a":
+            while True:
+                visible = filtered_rows(feed, filter_text)
+                selected = max(0, min(selected, max(0, len(visible) - 1)))
+                now = time.monotonic()
+                if now - last_client_check >= CLIENT_CHECK_SECONDS:
+                    client_running = await asyncio.to_thread(roblox_client_running)
+                    last_client_check = now
+                if message and now >= message_until:
+                    message = ""
+                    dirty = True
+                if dirty or now - last_render >= RENDER_INTERVAL_SECONDS:
+                    prompt_labels = {"filter": t("filter"), "delay": f"{t('delay')} ({t('seconds')})", "max_players": t("max_players")}
+                    render_ui(screen, colors, t, feed, selected, filter_text, connected, last_error, auto, telemetry, message, client_running,
+                              prompt_labels.get(prompt_mode or "", ""), prompt_buffer if prompt_mode else None,
+                              t("reconnect") if reload_task is not None and not reload_task.done() else "")
+                    dirty = False
+                    last_render = now
                 if auto.enabled:
-                    if auto_refresh_task is not None:
-                        auto_refresh_task.cancel()
+                    if auto.process is not None:
+                        if await asyncio.to_thread(auto.process.poll) is not None:
+                            auto.process = None
+                            if time.monotonic() - auto.started_at < EARLY_EXIT_SECONDS:
+                                delay = AUTO_RETRY_SECONDS
+                                auto.phase = "early_exit"
+                                log.info("client closed after %.0fs (<%ds), relaunching without pity", time.monotonic() - auto.started_at, EARLY_EXIT_SECONDS)
+                            else:
+                                delay = auto.pity_delay if auto.pity_enabled else AUTO_RETRY_SECONDS
+                                auto.phase = "process_done"
+                            auto.retry_at = time.monotonic() + delay
+                    elif auto_refresh_task is None and time.monotonic() >= auto.retry_at:
+                        auto_refresh_seq = frame_seq
+                        auto.phase = "refreshing"
+                        auto_refresh_task = asyncio.create_task(fetch_muffin())
+                    elif auto_refresh_task is not None and auto_refresh_task.done():
                         auto_refresh_task = None
-                    auto.stop()
-                    set_message(t("auto_disabled"))
-                elif visible:
-                    auto.enabled = True
-                    auto.marker = visible[selected].marker
-                    auto.last_job = ""
-                    auto.phase = "refreshing"
-                    auto.last_error = ""
-                    auto.retry_at = 0.0
-                    set_message(t("auto_enabled", marker=auto.marker))
-                else:
-                    set_message(t("no_selection"))
-            elif action == "f":
-                auto.filters.skip_full = not auto.filters.skip_full
-            elif action == "o":
-                auto.filters.only_open = not auto.filters.only_open
-            elif action == "n":
-                if auto.filters.player_count:
-                    auto.filters.player_count = False
-                else:
-                    prompt_mode, prompt_buffer = "max_players", str(auto.filters.max_players)
-            elif action == "s":
-                screen.nodelay(False)
-                t, restart = settings_menu(screen, colors, t, config, config_path, auto)
-                screen.nodelay(True)
-                language = t.language
+                        candidate = latest_for_marker(feed, auto.marker, auto.filters, auto.last_job) if frame_seq != auto_refresh_seq else None
+                        if candidate is None:
+                            auto.phase = "no_candidate"
+                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+                        elif not candidate.joinable:
+                            auto.phase = "no_server_id"
+                            auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+                        else:
+                            try:
+                                uri = await asyncio.to_thread(resolve_join_uri, candidate, muffin_token)
+                                if not uri:
+                                    raise RuntimeError("no_server_id")
+                                auto.process = await asyncio.to_thread(launch_sober, uri, True)
+                                auto.current_job = candidate.job_id
+                                auto.last_job = candidate.job_id
+                                auto.started_at = time.monotonic()
+                                auto.launches += 1
+                                telemetry.launches += 1
+                                telemetry.last_launch = time.time()
+                                auto.phase = "waiting_process"
+                                auto.last_error = ""
+                            except (OSError, RuntimeError) as exc:
+                                auto.last_error = str(exc)
+                                auto.phase = "error"
+                                auto.retry_at = time.monotonic() + AUTO_RETRY_SECONDS
+
+                try:
+                    raw_key = screen.get_wch()
+                except curses.error:
+                    await asyncio.sleep(INPUT_POLL_SECONDS)
+                    continue
+                if raw_key == getattr(curses, "KEY_MOUSE", -1):
+                    continue
+                if raw_key == "\x1b" and _consume_escape_sequence(screen, restore_blocking=False):
+                    continue
                 dirty = True
-                if restart:
+
+                if prompt_mode is not None:
+                    if raw_key in ("\n", "\r", curses.KEY_ENTER):
+                        if prompt_mode == "filter":
+                            filter_text = prompt_buffer.strip()
+                            selected = 0
+                        elif prompt_buffer.strip().isdigit():
+                            number = int(prompt_buffer.strip())
+                            if prompt_mode == "delay":
+                                auto.pity_delay = float(number)
+                                config["pity_delay"] = auto.pity_delay
+                                save_config(config, config_path)
+                            elif prompt_mode == "max_players":
+                                auto.filters.max_players = number
+                                auto.filters.player_count = True
+                        elif prompt_buffer.strip():
+                            set_message(t("invalid_number"))
+                        prompt_mode, prompt_buffer = None, ""
+                    elif raw_key == "\x1b":
+                        prompt_mode, prompt_buffer = None, ""
+                    elif raw_key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                        prompt_buffer = prompt_buffer[:-1]
+                    elif isinstance(raw_key, str) and raw_key.isprintable() and len(prompt_buffer) < 40:
+                        prompt_buffer += raw_key
+                    continue
+
+                if raw_key == curses.KEY_UP:
+                    action = "up"
+                elif raw_key == curses.KEY_DOWN:
+                    action = "down"
+                elif raw_key in ("\n", "\r", curses.KEY_ENTER):
+                    action = "enter"
+                elif raw_key == "\x1b":
+                    action = "q"
+                elif isinstance(raw_key, str):
+                    action = normalize_key(raw_key)
+                else:
+                    action = ""
+
+                if action == "q":
                     break
-            elif action == "p":
-                auto.pity_enabled = not auto.pity_enabled
-                config["pity_cooldown_enabled"] = auto.pity_enabled
-                save_config(config, config_path)
-            elif action == "enter":
-                if visible:
-                    row = visible[selected]
-                    if row.joinable:
-                        try:
-                            uri = await asyncio.to_thread(resolve_join_uri, row, muffin_token)
-                            if not uri:
-                                raise RuntimeError("no_server_id")
-                            await asyncio.to_thread(launch_sober, uri)
-                            telemetry.launches += 1
-                            telemetry.last_launch = time.time()
-                            set_message(t("launch_sent", name=row.name))
-                        except (OSError, RuntimeError) as exc:
-                            set_message(err_text(t, exc))
+                if action in ("up", "k"):
+                    selected = max(0, selected - 1)
+                elif action in ("down", "j"):
+                    selected = min(max(0, len(visible) - 1), selected + 1)
+                elif action == "/":
+                    prompt_mode, prompt_buffer = "filter", filter_text
+                elif action == "c":
+                    filter_text = ""
+                    selected = 0
+                elif action == "r":
+                    if reload_task is None or reload_task.done():
+                        reload_task = asyncio.create_task(fetch_muffin())
+                elif action == "a":
+                    if auto.enabled:
+                        if auto_refresh_task is not None:
+                            auto_refresh_task.cancel()
+                            auto_refresh_task = None
+                        auto.stop()
+                        set_message(t("auto_disabled"))
+                    elif visible:
+                        auto.enabled = True
+                        auto.marker = visible[selected].marker
+                        auto.last_job = ""
+                        auto.phase = "refreshing"
+                        auto.last_error = ""
+                        auto.retry_at = 0.0
+                        set_message(t("auto_enabled", marker=auto.marker))
                     else:
-                        set_message(t("no_server_id"))
+                        set_message(t("no_selection"))
+                elif action == "f":
+                    auto.filters.skip_full = not auto.filters.skip_full
+                elif action == "o":
+                    auto.filters.only_open = not auto.filters.only_open
+                elif action == "n":
+                    if auto.filters.player_count:
+                        auto.filters.player_count = False
+                    else:
+                        prompt_mode, prompt_buffer = "max_players", str(auto.filters.max_players)
+                elif action == "s":
+                    screen.nodelay(False)
+                    t, restart = settings_menu(screen, colors, t, config, config_path, auto)
+                    screen.nodelay(True)
+                    language = t.language
+                    dirty = True
+                    if restart:
+                        break
+                elif action == "p":
+                    auto.pity_enabled = not auto.pity_enabled
+                    config["pity_cooldown_enabled"] = auto.pity_enabled
+                    save_config(config, config_path)
+                elif action == "enter":
+                    if visible:
+                        row = visible[selected]
+                        if row.joinable:
+                            try:
+                                uri = await asyncio.to_thread(resolve_join_uri, row, muffin_token)
+                                if not uri:
+                                    raise RuntimeError("no_server_id")
+                                await asyncio.to_thread(launch_sober, uri)
+                                telemetry.launches += 1
+                                telemetry.last_launch = time.time()
+                                set_message(t("launch_sent", name=row.name))
+                            except (OSError, RuntimeError) as exc:
+                                set_message(err_text(t, exc))
+                        else:
+                            set_message(t("no_server_id"))
     finally:
         for task in (reload_task, auto_refresh_task, muffin_task):
             if task is not None:
