@@ -2,12 +2,15 @@ use crate::engine::{JailSpyEngine, UiSnapshot};
 use crate::i18n::{self, Lang};
 use crate::models::{Robbery, ToastKind, APP_VERSION};
 use crate::platform;
-use crate::theme::{ease_out_cubic, lerp_color, Palette, ThemeId};
+use crate::theme::{
+    ease_expressive_spring, ease_in_out_cubic, ease_out_cubic, lerp_color, lerp_f32,
+    spring_for_bool, Palette, StyleMode, ThemeId,
+};
 use chrono::{Local, TimeZone};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Vec2, Visuals,
+    Id, Key, Layout, Margin, Mesh, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, Vec2, Visuals,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -147,6 +150,16 @@ pub struct JailSpyApp {
     theme_current: Palette,
     theme_anim_start: Option<Instant>,
 
+    // Smooth bidirectional transitions for M3 Expressive & Frosted Glass
+    m3_from: f32,
+    m3_target: bool,
+    m3_current: f32,
+    m3_anim_start: Option<Instant>,
+    frosted_from: f32,
+    frosted_target: bool,
+    frosted_current: f32,
+    frosted_anim_start: Option<Instant>,
+
     // Navigation & filter state
     search: String,
     selected_tab: String,
@@ -163,15 +176,17 @@ pub struct JailSpyApp {
     setup_error: String,
     setup_opened_at: Option<Instant>,
 
-    // Settings modal (animated open & close)
+    // Settings modal
     settings_open: bool,
     settings_lang: Lang,
     settings_theme: ThemeId,
+    settings_m3: bool,
+    settings_frosted: bool,
     settings_delay_buf: String,
     settings_token: String,
     settings_error: String,
 
-    // Smooth micro-animation state
+    // Micro-animation state
     app_started_at: Instant,
     refresh_spin_angle: f32,
     seen_toast_id: u64,
@@ -187,12 +202,22 @@ impl JailSpyApp {
         apply_theme(&cc.egui_ctx, pal);
         engine.attach_egui_ctx(cc.egui_ctx.clone());
         let now = Instant::now();
+        let init_m3 = snap.m3_expressive;
+        let init_frosted = snap.m3_expressive && snap.frosted_glass;
         Self {
             engine,
             theme_from: pal,
             theme_to_id: snap.theme,
             theme_current: pal,
             theme_anim_start: None,
+            m3_from: if init_m3 { 1.0 } else { 0.0 },
+            m3_target: init_m3,
+            m3_current: if init_m3 { 1.0 } else { 0.0 },
+            m3_anim_start: None,
+            frosted_from: if init_frosted { 1.0 } else { 0.0 },
+            frosted_target: init_frosted,
+            frosted_current: if init_frosted { 1.0 } else { 0.0 },
+            frosted_anim_start: None,
             search: String::new(),
             selected_tab: String::new(),
             tab_switched_at: now,
@@ -207,6 +232,8 @@ impl JailSpyApp {
             settings_open: false,
             settings_lang: snap.lang,
             settings_theme: snap.theme,
+            settings_m3: snap.m3_expressive,
+            settings_frosted: snap.frosted_glass,
             settings_delay_buf: format!("{}", snap.pity_delay as u32),
             settings_token: String::new(),
             settings_error: String::new(),
@@ -218,7 +245,12 @@ impl JailSpyApp {
         }
     }
 
-    fn update_theme_transition(&mut self, ctx: &egui::Context, target: ThemeId, visible_window: bool) -> Palette {
+    fn update_theme_transition(
+        &mut self,
+        ctx: &egui::Context,
+        target: ThemeId,
+        visible_window: bool,
+    ) -> Palette {
         if target != self.theme_to_id {
             self.theme_from = self.theme_current;
             self.theme_to_id = target;
@@ -240,9 +272,66 @@ impl JailSpyApp {
         self.theme_current
     }
 
+    fn update_style_mode_transition(
+        &mut self,
+        ctx: &egui::Context,
+        target_m3: bool,
+        target_frosted: bool,
+        visible_window: bool,
+    ) -> StyleMode {
+        let mut animating = false;
+
+        if target_m3 != self.m3_target {
+            self.m3_from = self.m3_current;
+            self.m3_target = target_m3;
+            self.m3_anim_start = Some(Instant::now());
+        }
+        if let Some(start) = self.m3_anim_start {
+            let raw = (start.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+            let t = ease_out_cubic(raw);
+            let dst = if self.m3_target { 1.0 } else { 0.0 };
+            self.m3_current = lerp_f32(self.m3_from, dst, t);
+            if raw < 1.0 && visible_window {
+                animating = true;
+            } else {
+                self.m3_current = dst;
+                self.m3_anim_start = None;
+            }
+        }
+
+        if target_frosted != self.frosted_target {
+            self.frosted_from = self.frosted_current;
+            self.frosted_target = target_frosted;
+            self.frosted_anim_start = Some(Instant::now());
+        }
+        if let Some(start) = self.frosted_anim_start {
+            let raw = (start.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            let t = ease_out_cubic(raw);
+            let dst = if self.frosted_target { 1.0 } else { 0.0 };
+            self.frosted_current = lerp_f32(self.frosted_from, dst, t);
+            if raw < 1.0 && visible_window {
+                animating = true;
+            } else {
+                self.frosted_current = dst;
+                self.frosted_anim_start = None;
+            }
+        }
+
+        if animating {
+            ctx.request_repaint();
+        }
+
+        StyleMode {
+            m3: self.m3_current,
+            frosted: self.frosted_current,
+        }
+    }
+
     fn open_settings(&mut self, snap: &UiSnapshot) {
         self.settings_lang = snap.lang;
         self.settings_theme = snap.theme;
+        self.settings_m3 = snap.m3_expressive;
+        self.settings_frosted = snap.frosted_glass;
         self.settings_delay_buf = format!("{}", snap.pity_delay as u32);
         self.settings_token.clear();
         self.settings_error.clear();
@@ -371,6 +460,7 @@ impl JailSpyApp {
         ctx: &egui::Context,
         snap: &UiSnapshot,
         pal: Palette,
+        mode: StyleMode,
         window_focused: bool,
     ) {
         let s = i18n::strings(snap.lang);
@@ -379,7 +469,6 @@ impl JailSpyApp {
             self.refresh_spin_angle = (self.refresh_spin_angle + dt * 6.0) % std::f32::consts::TAU;
             ctx.request_repaint();
         } else if self.refresh_spin_angle.abs() > 0.01 {
-            // Smoothly finish the current rotation instead of snapping
             let dt = ctx.input(|i| i.stable_dt).min(0.05);
             self.refresh_spin_angle += dt * 7.5;
             if self.refresh_spin_angle >= std::f32::consts::TAU {
@@ -389,7 +478,6 @@ impl JailSpyApp {
             }
         }
 
-        // Subtle live radar breathing pulse (only animated while focused!)
         let pulse_phase = if snap.connected && window_focused {
             ctx.request_repaint_after(Duration::from_millis(33));
             (self.app_started_at.elapsed().as_secs_f32() % 2.8) / 2.8
@@ -397,15 +485,20 @@ impl JailSpyApp {
             0.0
         };
 
+        let header_fill = if mode.frosted > 0.005 {
+            Color32::TRANSPARENT
+        } else {
+            pal.bg_canvas
+        };
+
         egui::TopBottomPanel::top("app_header")
-            .frame(Frame::NONE.fill(pal.bg_canvas).inner_margin(Margin {
+            .frame(Frame::NONE.fill(header_fill).inner_margin(Margin {
                 left: 28,
                 right: 28,
                 top: 22,
                 bottom: 10,
             }))
             .show(ctx, |ui| {
-                // Row 1: Bold wide JAILSPY + uniformly aligned 34px right controls
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 36.0),
                     Layout::left_to_right(Align::Center),
@@ -425,49 +518,64 @@ impl JailSpyApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Settings gear button (smoothly rotates +35 deg on hover!)
+                            let gear_target = self.settings_open
+                                || ctx.memory(|m| {
+                                    m.data
+                                        .get_temp::<bool>(Id::new("hdr_settings_h"))
+                                        .unwrap_or(false)
+                                });
                             let gear_hov = ctx.animate_bool_with_time(
                                 Id::new("hdr_gear_rot"),
-                                self.settings_open
-                                    || ctx.memory(|m| {
-                                        m.data.get_temp::<bool>(Id::new("hdr_settings_h")).unwrap_or(false)
-                                    }),
-                                0.18,
+                                gear_target,
+                                0.20,
                             );
                             let gear_resp = header_icon_btn(
                                 ui,
                                 "hdr_settings",
                                 s.kb_settings,
                                 pal,
+                                mode,
                                 |p, r, col| {
-                                    paint_gear_icon(p, r.center(), col, ease_out_cubic(gear_hov) * 0.65);
+                                    paint_gear_icon(
+                                        p,
+                                        r.center(),
+                                        col,
+                                        spring_for_bool(gear_hov, gear_target, mode.m3 * 0.45)
+                                            * 0.65,
+                                    );
                                 },
                             );
                             ctx.memory_mut(|m| {
-                                m.data.insert_temp(Id::new("hdr_settings_h"), gear_resp.hovered());
+                                m.data
+                                    .insert_temp(Id::new("hdr_settings_h"), gear_resp.hovered());
                             });
                             if gear_resp.clicked() {
                                 self.open_settings(snap);
                             }
 
-                            // Refresh button (spins smoothly while refreshing)
                             let spin = self.refresh_spin_angle;
                             let is_ref = snap.refreshing;
-                            if header_icon_btn(ui, "hdr_refresh", s.kb_refresh, pal, |p, r, col| {
-                                paint_refresh_icon(
-                                    p,
-                                    r.center(),
-                                    if is_ref { pal.accent } else { col },
-                                    spin,
-                                );
-                            })
+                            if header_icon_btn(
+                                ui,
+                                "hdr_refresh",
+                                s.kb_refresh,
+                                pal,
+                                mode,
+                                |p, r, col| {
+                                    paint_refresh_icon(
+                                        p,
+                                        r.center(),
+                                        if is_ref { pal.accent } else { col },
+                                        spin,
+                                    );
+                                },
+                            )
                             .clicked()
                             {
                                 self.engine.trigger_refresh();
                             }
 
-                            // Quick theme cycle button (live accent dot scales smoothly on hover)
-                            if header_theme_btn(ui, snap.theme, pal).clicked() {
+                            if header_theme_btn(ui, snap.theme, pal, mode).clicked() {
                                 let idx = ThemeId::ALL
                                     .iter()
                                     .position(|t| *t == snap.theme)
@@ -476,14 +584,12 @@ impl JailSpyApp {
                                 self.engine.set_theme(next);
                             }
 
-                            // Sliding language toggle (RU | EN, exact 34px tall)
                             if let Some(new_lang) =
-                                lang_segment(ui, "hdr_lang", snap.lang, false, pal)
+                                lang_segment(ui, "hdr_lang", snap.lang, false, pal, mode)
                             {
                                 self.engine.set_language(new_lang);
                             }
 
-                            // Live status pill (exact 34px tall, LTR: ● В сети  1243)
                             let (dot_col, status_lbl) = if snap.connected {
                                 (pal.positive, s.live)
                             } else if snap.last_error.is_some() {
@@ -499,6 +605,7 @@ impl JailSpyApp {
                                 snap.connected && window_focused,
                                 pulse_phase,
                                 pal,
+                                mode,
                             );
                         });
                     },
@@ -506,7 +613,7 @@ impl JailSpyApp {
 
                 ui.add_space(16.0);
 
-                // Row 2: Robbery server tabs with smoothly gliding underline
+                // Row 2: Robbery server tabs (underlined in Standard, floating tonal pill in M3 Expressive!)
                 let mut counts: HashMap<&str, usize> = HashMap::new();
                 for r in &snap.rows {
                     *counts.entry(r.marker.as_str()).or_insert(0) += 1;
@@ -514,65 +621,111 @@ impl JailSpyApp {
                 let mut markers: Vec<(&str, usize)> = counts.into_iter().collect();
                 markers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-                ScrollArea::horizontal()
-                    .id_salt("robbery_tabs")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                // Keep constant padding on the tab rail so toggling Frosted Glass never shifts layout
+                let tab_rail_fill = if mode.frosted > 0.01 {
+                    mode.surface_fill(pal, Color32::TRANSPARENT, 0.56)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let tab_rail_stroke = if mode.frosted > 0.01 {
+                    Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+                } else {
+                    Stroke::NONE
+                };
+
+                Frame::NONE
+                    .fill(tab_rail_fill)
+                    .stroke(tab_rail_stroke)
+                    .corner_radius(CornerRadius::same(lerp_f32(12.0, 22.0, mode.m3).round() as u8))
+                    .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        let mut active_rect: Option<(Rect, Color32)> = None;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (all_rect, all_resp) = server_tab(
-                                ui,
-                                s.all_robberies,
-                                snap.rows.len(),
-                                self.selected_tab.is_empty(),
-                                false,
-                                pal,
-                            );
-                            if self.selected_tab.is_empty() {
-                                active_rect = Some((all_rect, pal.accent));
-                            }
-                            if all_resp.clicked() {
-                                self.switch_tab(String::new());
-                            }
+                        ScrollArea::horizontal()
+                            .id_salt("robbery_tabs")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                let mut active_rect: Option<(Rect, Color32)> = None;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (all_rect, all_resp) = server_tab(
+                                        ui,
+                                        s.all_robberies,
+                                        snap.rows.len(),
+                                        self.selected_tab.is_empty(),
+                                        false,
+                                        pal,
+                                        mode,
+                                    );
+                                    if self.selected_tab.is_empty() {
+                                        active_rect = Some((all_rect, pal.accent));
+                                    }
+                                    if all_resp.clicked() {
+                                        self.switch_tab(String::new());
+                                    }
 
-                            for (marker, cnt) in &markers {
-                                let active = self.selected_tab == *marker;
-                                let auto_locked =
-                                    snap.auto.enabled && snap.auto.marker == *marker;
-                                let (rect, resp) =
-                                    server_tab(ui, marker, *cnt, active, auto_locked, pal);
-                                if active {
-                                    active_rect = Some((
-                                        rect,
-                                        if auto_locked { pal.warning } else { pal.accent },
-                                    ));
-                                }
-                                if resp.clicked() {
-                                    self.switch_tab((*marker).to_string());
-                                }
-                            }
-                        });
+                                    for (marker, cnt) in &markers {
+                                        let active = self.selected_tab == *marker;
+                                        let auto_locked =
+                                            snap.auto.enabled && snap.auto.marker == *marker;
+                                        let (rect, resp) = server_tab(
+                                            ui,
+                                            marker,
+                                            *cnt,
+                                            active,
+                                            auto_locked,
+                                            pal,
+                                            mode,
+                                        );
+                                        if active {
+                                            active_rect = Some((
+                                                rect,
+                                                if auto_locked {
+                                                    pal.warning
+                                                } else {
+                                                    pal.accent
+                                                },
+                                            ));
+                                        }
+                                        if resp.clicked() {
+                                            self.switch_tab((*marker).to_string());
+                                        }
+                                    }
+                                });
 
-                        if let Some((target, col)) = active_rect {
-                            let target_x = target.left() + 12.0;
-                            let target_w = (target.width() - 24.0).max(12.0);
-                            let anim_x = ctx.animate_value_with_time(
-                                Id::new("tab_underline_x"),
-                                target_x,
-                                0.18,
-                            );
-                            let anim_w = ctx.animate_value_with_time(
-                                Id::new("tab_underline_w"),
-                                target_w,
-                                0.18,
-                            );
-                            let bar = Rect::from_min_size(
-                                Pos2::new(anim_x, target.bottom() - 2.0),
-                                Vec2::new(anim_w, 2.0),
-                            );
-                            ui.painter().rect_filled(bar, 1.0, col);
-                        }
+                                // Sliding bottom accent underline (fades out cleanly as M3 tonal pills take over!)
+                                if let Some((target, col)) = active_rect {
+                                    let line_alpha = ((1.0 - mode.m3 * 0.85).clamp(0.0, 1.0) * 255.0) as u8;
+                                    if line_alpha > 4 {
+                                        let target_x = target.left() + 12.0;
+                                        let target_w = (target.width() - 24.0).max(12.0);
+                                        let anim_x = ctx.animate_value_with_time(
+                                            Id::new("tab_underline_x"),
+                                            target_x,
+                                            0.18,
+                                        );
+                                        let anim_w = ctx.animate_value_with_time(
+                                            Id::new("tab_underline_w"),
+                                            target_w,
+                                            0.18,
+                                        );
+                                        let bar = Rect::from_min_size(
+                                            Pos2::new(anim_x, target.bottom() - 2.0),
+                                            Vec2::new(anim_w, 2.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(
+                                                col.r(),
+                                                col.g(),
+                                                col.b(),
+                                                line_alpha,
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
                     });
             });
     }
@@ -583,13 +736,19 @@ impl JailSpyApp {
         snap: &UiSnapshot,
         visible: &[&Robbery],
         pal: Palette,
+        mode: StyleMode,
         window_focused: bool,
     ) {
         let s = i18n::strings(snap.lang);
         let selected_row = visible.get(self.selected_idx).copied();
+        let body_fill = if mode.frosted > 0.005 {
+            Color32::TRANSPARENT
+        } else {
+            pal.bg_canvas
+        };
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(pal.bg_canvas).inner_margin(Margin {
+            .frame(Frame::NONE.fill(body_fill).inner_margin(Margin {
                 left: 28,
                 right: 28,
                 top: 10,
@@ -600,7 +759,7 @@ impl JailSpyApp {
                     Frame::NONE
                         .fill(pal.danger_soft)
                         .stroke(Stroke::new(1.0_f32, pal.danger_border))
-                        .corner_radius(CornerRadius::same(12))
+                        .corner_radius(CornerRadius::same(lerp_f32(12.0, 20.0, mode.m3) as u8))
                         .inner_margin(Margin::symmetric(16, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -611,8 +770,15 @@ impl JailSpyApp {
                                         .color(pal.danger_text),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if secondary_button(ui, "fix_tok", s.update_token, 30.0, pal)
-                                        .clicked()
+                                    if secondary_button(
+                                        ui,
+                                        "fix_tok",
+                                        s.update_token,
+                                        30.0,
+                                        pal,
+                                        mode,
+                                    )
+                                    .clicked()
                                     {
                                         self.open_settings(snap);
                                     }
@@ -643,6 +809,7 @@ impl JailSpyApp {
                                 left_w,
                                 total_h,
                                 pal,
+                                mode,
                                 window_focused,
                             );
                         },
@@ -652,7 +819,15 @@ impl JailSpyApp {
                         Vec2::new(right_w, total_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            self.render_action_panel(ctx, ui, snap, selected_row, right_w, pal);
+                            self.render_action_panel(
+                                ctx,
+                                ui,
+                                snap,
+                                selected_row,
+                                right_w,
+                                pal,
+                                mode,
+                            );
                         },
                     );
                 });
@@ -669,21 +844,30 @@ impl JailSpyApp {
         width: f32,
         height: f32,
         pal: Palette,
+        mode: StyleMode,
         window_focused: bool,
     ) {
         let s = i18n::strings(snap.lang);
 
-        // Smooth subtle list entrance offset when switching robbery tabs
-        let tab_raw = (self.tab_switched_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let tab_raw = (self.tab_switched_at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
         if tab_raw < 1.0 && window_focused {
             ctx.request_repaint();
         }
-        let tab_ease = ease_out_cubic(tab_raw);
-        let tab_y_nudge = (1.0 - tab_ease) * 6.0;
+        let tab_ease = ease_expressive_spring(tab_raw, mode.m3 * 0.4);
+        let tab_y_nudge = ((1.0 - tab_ease) * 6.0).max(0.0);
+
+        let card_r = mode.card_radius();
+        let card_fill = mode.surface_fill(pal, pal.bg_card, 0.72);
+        let card_stroke = if mode.frosted > 0.01 {
+            Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+        } else {
+            Stroke::NONE
+        };
 
         Frame::NONE
-            .fill(pal.bg_card)
-            .corner_radius(CornerRadius::same(16))
+            .fill(card_fill)
+            .stroke(card_stroke)
+            .corner_radius(CornerRadius::same(card_r.round() as u8))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_size(Vec2::new(width - 32.0, height - 32.0));
@@ -694,10 +878,24 @@ impl JailSpyApp {
                     Vec2::new(ui.available_width(), 34.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        // Search box (exact 34px tall)
+                        let search_bg = if mode.frosted > 0.01 {
+                            Color32::from_rgba_unmultiplied(
+                                pal.bg_canvas.r(),
+                                pal.bg_canvas.g(),
+                                pal.bg_canvas.b(),
+                                lerp_f32(255.0, 175.0, mode.frosted) as u8,
+                            )
+                        } else {
+                            pal.bg_canvas
+                        };
                         Frame::NONE
-                            .fill(pal.bg_canvas)
-                            .corner_radius(CornerRadius::same(10))
+                            .fill(search_bg)
+                            .stroke(if mode.frosted > 0.01 {
+                                Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(mode.control_radius() as u8))
                             .inner_margin(Margin::symmetric(12, 0))
                             .show(ui, |ui| {
                                 ui.allocate_ui_with_layout(
@@ -755,19 +953,22 @@ impl JailSpyApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Max players pill (exact 34px tall)
                             let max_on = snap.filters.player_count;
                             let max_t = ctx.animate_bool_with_time(
                                 Id::new("pill_max_anim"),
                                 max_on,
                                 0.14,
                             );
-                            let max_bg = lerp_color(pal.bg_elevated, pal.accent_soft, max_t);
-                            let max_fg = lerp_color(pal.text_secondary, pal.accent, max_t);
+                            let active_bg =
+                                lerp_color(pal.accent_soft, pal.primary_container, mode.m3);
+                            let active_fg =
+                                lerp_color(pal.accent, pal.on_primary_container, mode.m3);
+                            let max_bg = lerp_color(pal.bg_elevated, active_bg, max_t);
+                            let max_fg = lerp_color(pal.text_secondary, active_fg, max_t);
 
                             Frame::NONE
                                 .fill(max_bg)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(mode.control_radius() as u8))
                                 .inner_margin(Margin::symmetric(12, 0))
                                 .show(ui, |ui| {
                                     ui.allocate_ui_with_layout(
@@ -825,6 +1026,7 @@ impl JailSpyApp {
                                 s.only_open,
                                 snap.filters.only_open,
                                 pal,
+                                mode,
                             )
                             .clicked()
                             {
@@ -837,6 +1039,7 @@ impl JailSpyApp {
                                 s.skip_full,
                                 snap.filters.skip_full,
                                 pal,
+                                mode,
                             )
                             .clicked()
                             {
@@ -875,7 +1078,8 @@ impl JailSpyApp {
                         }
                         if has_filters {
                             ui.add_space(12.0);
-                            if secondary_button(ui, "reset_f", s.clear_filters, 34.0, pal).clicked()
+                            if secondary_button(ui, "reset_f", s.clear_filters, 34.0, pal, mode)
+                                .clicked()
                             {
                                 self.search.clear();
                                 self.switch_tab(String::new());
@@ -914,197 +1118,221 @@ impl JailSpyApp {
                                     Vec2::new(list_w - 6.0, row_h),
                                     Sense::click(),
                                 );
-                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let hovered = ui.rect_contains_pointer(rect);
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let hovered = ui.rect_contains_pointer(rect);
 
-                            let hover_t = ctx.animate_bool_with_time(
-                                Id::new(("row_hov", idx)),
-                                hovered && !is_selected,
-                                0.13,
-                            );
-                            let sel_t = ctx.animate_bool_with_time(
-                                Id::new(("row_sel", idx)),
-                                is_selected || is_auto_current,
-                                0.16,
-                            );
-                            let press_shrink = if resp.is_pointer_button_down_on() { 0.8 } else { 0.0 };
-
-                            let base = lerp_color(pal.bg_card, pal.bg_elevated, hover_t);
-                            let fill = lerp_color(base, pal.bg_selected, sel_t);
-                            let draw_rect = rect.shrink(press_shrink);
-                            let p = ui.painter();
-                            p.rect_filled(draw_rect, 10.0, fill);
-
-                            if sel_t > 0.02 {
-                                let bar_col = if is_auto_current {
-                                    pal.warning
+                                let hover_t = ctx.animate_bool_with_time(
+                                    Id::new(("row_hov", idx)),
+                                    hovered && !is_selected,
+                                    0.13,
+                                );
+                                let sel_t = ctx.animate_bool_with_time(
+                                    Id::new(("row_sel", idx)),
+                                    is_selected || is_auto_current,
+                                    0.16,
+                                );
+                                let press_shrink = if resp.is_pointer_button_down_on() {
+                                    lerp_f32(0.8, 1.4, mode.m3)
                                 } else {
-                                    pal.accent
+                                    0.0
                                 };
-                                let max_h = draw_rect.height() - 18.0;
-                                let h = max_h * ease_out_cubic(sel_t);
-                                let bar = Rect::from_center_size(
-                                    Pos2::new(draw_rect.left() + 5.5, draw_rect.center().y),
-                                    Vec2::new(3.0, h),
+
+                                // Keep content rows crisp and transparent over the card surface
+                                let idle_row_bg = Color32::TRANSPARENT;
+                                let sel_target = lerp_color(
+                                    pal.bg_selected,
+                                    lerp_color(pal.bg_selected, pal.primary_container, 0.35),
+                                    mode.m3,
                                 );
-                                p.rect_filled(bar, 1.5, bar_col);
-                            }
+                                let base = lerp_color(idle_row_bg, pal.bg_elevated, hover_t);
+                                let fill = lerp_color(base, sel_target, sel_t);
+                                let draw_rect = rect.shrink(press_shrink);
+                                let row_r = mode.row_radius(is_selected || is_auto_current);
+                                let p = ui.painter();
+                                if fill.a() > 0 {
+                                    p.rect_filled(draw_rect, row_r, fill);
+                                }
 
-                            let cy = draw_rect.center().y;
-                            let x_nudge = (hover_t.max(sel_t)) * 3.0;
-
-                            let title_text = if showing_single_robbery {
-                                format!("#{}", idx + 1)
-                            } else {
-                                truncate_chars(&row.name, 20)
-                            };
-                            p.text(
-                                Pos2::new(draw_rect.left() + 18.0 + x_nudge, cy),
-                                egui::Align2::LEFT_CENTER,
-                                title_text,
-                                if showing_single_robbery {
-                                    font_mono_medium(13.0)
-                                } else {
-                                    font_medium(14.0)
-                                },
-                                if showing_single_robbery {
-                                    pal.text_muted
-                                } else {
-                                    pal.text_primary
-                                },
-                            );
-
-                            let status_x = if showing_single_robbery {
-                                draw_rect.left() + 64.0
-                            } else {
-                                draw_rect.left() + (draw_rect.width() * 0.28).max(168.0)
-                            };
-                            let (s_col, s_lbl) = if row.status_code == 1 {
-                                (pal.positive, s.status_open)
-                            } else if row.status_code == 2 {
-                                (pal.warning, s.status_active)
-                            } else {
-                                (pal.text_muted, s.status_unknown)
-                            };
-                            p.circle_filled(Pos2::new(status_x, cy), 4.0, s_col);
-                            p.text(
-                                Pos2::new(status_x + 12.0, cy),
-                                egui::Align2::LEFT_CENTER,
-                                s_lbl,
-                                font_medium(13.0),
-                                s_col,
-                            );
-
-                            let time_x = status_x + 114.0;
-                            p.text(
-                                Pos2::new(time_x, cy),
-                                egui::Align2::LEFT_CENTER,
-                                &row.opening_time,
-                                font_mono(12.5),
-                                pal.text_secondary,
-                            );
-
-                            let id_x = time_x + 82.0;
-                            if draw_rect.right() - id_x > 210.0 && !row.job_id.is_empty() {
-                                p.text(
-                                    Pos2::new(id_x, cy),
-                                    egui::Align2::LEFT_CENTER,
-                                    truncate_chars(&row.job_id, 12),
-                                    font_mono(12.0),
-                                    pal.text_muted,
-                                );
-                                if hovered || is_selected {
-                                    let copy_rect = Rect::from_center_size(
-                                        Pos2::new(id_x + 98.0, cy),
-                                        Vec2::splat(22.0),
-                                    );
-                                    let cresp = ui
-                                        .interact(
-                                            copy_rect,
-                                            Id::new(("copy_srv", idx)),
-                                            Sense::click(),
+                                if sel_t > 0.02 {
+                                    let bar_col = if is_auto_current {
+                                        pal.warning
+                                    } else {
+                                        pal.accent
+                                    };
+                                    let max_h = draw_rect.height() - 18.0;
+                                    let h = max_h
+                                        * spring_for_bool(
+                                            sel_t,
+                                            is_selected || is_auto_current,
+                                            mode.m3 * 0.35,
                                         )
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    if cresp.hovered() {
-                                        p.rect_filled(copy_rect, 6.0, pal.bg_hover);
-                                    }
-                                    paint_copy_icon(
-                                        p,
-                                        copy_rect.center(),
-                                        if cresp.hovered() {
-                                            pal.text_primary
-                                        } else {
-                                            pal.text_muted
-                                        },
-                                        fill,
+                                        .clamp(0.0, 1.0);
+                                    let bar = Rect::from_center_size(
+                                        Pos2::new(draw_rect.left() + 6.5, draw_rect.center().y),
+                                        Vec2::new(3.0, h),
                                     );
-                                    if cresp.clicked() {
-                                        copied_job = Some(row.job_id.clone());
+                                    p.rect_filled(bar, 1.5, bar_col);
+                                }
+
+                                let cy = draw_rect.center().y;
+                                let x_nudge = (hover_t.max(sel_t)) * lerp_f32(3.0, 5.0, mode.m3);
+
+                                let title_text = if showing_single_robbery {
+                                    format!("#{}", idx + 1)
+                                } else {
+                                    truncate_chars(&row.name, 20)
+                                };
+                                p.text(
+                                    Pos2::new(draw_rect.left() + 18.0 + x_nudge, cy),
+                                    egui::Align2::LEFT_CENTER,
+                                    title_text,
+                                    if showing_single_robbery {
+                                        font_mono_medium(13.0)
+                                    } else {
+                                        font_medium(14.0)
+                                    },
+                                    if showing_single_robbery {
+                                        pal.text_muted
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+
+                                let status_x = if showing_single_robbery {
+                                    draw_rect.left() + 64.0
+                                } else {
+                                    draw_rect.left() + (draw_rect.width() * 0.28).max(168.0)
+                                };
+                                let (s_col, s_lbl) = if row.status_code == 1 {
+                                    (pal.positive, s.status_open)
+                                } else if row.status_code == 2 {
+                                    (pal.warning, s.status_active)
+                                } else {
+                                    (pal.text_muted, s.status_unknown)
+                                };
+                                p.circle_filled(Pos2::new(status_x, cy), 4.0, s_col);
+                                p.text(
+                                    Pos2::new(status_x + 12.0, cy),
+                                    egui::Align2::LEFT_CENTER,
+                                    s_lbl,
+                                    font_medium(13.0),
+                                    s_col,
+                                );
+
+                                let time_x = status_x + 114.0;
+                                p.text(
+                                    Pos2::new(time_x, cy),
+                                    egui::Align2::LEFT_CENTER,
+                                    &row.opening_time,
+                                    font_mono(12.5),
+                                    pal.text_secondary,
+                                );
+
+                                let id_x = time_x + 82.0;
+                                if draw_rect.right() - id_x > 210.0 && !row.job_id.is_empty() {
+                                    p.text(
+                                        Pos2::new(id_x, cy),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_chars(&row.job_id, 12),
+                                        font_mono(12.0),
+                                        pal.text_muted,
+                                    );
+                                    if hovered || is_selected {
+                                        let copy_rect = Rect::from_center_size(
+                                            Pos2::new(id_x + 98.0, cy),
+                                            Vec2::splat(22.0),
+                                        );
+                                        let cresp = ui
+                                            .interact(
+                                                copy_rect,
+                                                Id::new(("copy_srv", idx)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if cresp.hovered() {
+                                            p.rect_filled(copy_rect, 6.0, pal.bg_hover);
+                                        }
+                                        paint_copy_icon(
+                                            p,
+                                            copy_rect.center(),
+                                            if cresp.hovered() {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_muted
+                                            },
+                                            if fill.a() > 200 { fill } else { pal.bg_card },
+                                        );
+                                        if cresp.clicked() {
+                                            copied_job = Some(row.job_id.clone());
+                                        }
                                     }
                                 }
+
+                                let right_edge = draw_rect.right() - 16.0;
+                                let total_str = row
+                                    .total_players
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "—".to_string());
+                                let split_str = match (row.criminals, row.cops) {
+                                    (Some(c), Some(cp)) => format!("{c}c / {cp}p"),
+                                    _ => String::new(),
+                                };
+
+                                let players_x = if row.server_full {
+                                    let badge_rect = Rect::from_min_size(
+                                        Pos2::new(right_edge - 48.0, cy - 10.0),
+                                        Vec2::new(48.0, 20.0),
+                                    );
+                                    p.rect_filled(
+                                        badge_rect,
+                                        lerp_f32(6.0, 10.0, mode.m3),
+                                        pal.danger_soft,
+                                    );
+                                    p.text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        s.full_badge,
+                                        font_medium(11.0),
+                                        pal.danger_text,
+                                    );
+                                    badge_rect.left() - 12.0
+                                } else {
+                                    right_edge
+                                };
+
+                                if !split_str.is_empty() {
+                                    p.text(
+                                        Pos2::new(players_x, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &split_str,
+                                        font_mono(12.0),
+                                        pal.text_muted,
+                                    );
+                                    p.text(
+                                        Pos2::new(players_x - 66.0, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &total_str,
+                                        font_mono_medium(13.5),
+                                        pal.text_primary,
+                                    );
+                                } else {
+                                    p.text(
+                                        Pos2::new(players_x, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &total_str,
+                                        font_mono_medium(13.5),
+                                        pal.text_primary,
+                                    );
+                                }
+
+                                if resp.double_clicked() {
+                                    self.selected_idx = idx;
+                                    double_clicked_row = Some(row.clone());
+                                } else if resp.clicked() {
+                                    self.selected_idx = idx;
+                                }
                             }
-
-                            let right_edge = draw_rect.right() - 16.0;
-                            let total_str = row
-                                .total_players
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "—".to_string());
-                            let split_str = match (row.criminals, row.cops) {
-                                (Some(c), Some(cp)) => format!("{c}c / {cp}p"),
-                                _ => String::new(),
-                            };
-
-                            let players_x = if row.server_full {
-                                let badge_rect = Rect::from_min_size(
-                                    Pos2::new(right_edge - 48.0, cy - 10.0),
-                                    Vec2::new(48.0, 20.0),
-                                );
-                                p.rect_filled(badge_rect, 6.0, pal.danger_soft);
-                                p.text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    s.full_badge,
-                                    font_medium(11.0),
-                                    pal.danger_text,
-                                );
-                                badge_rect.left() - 12.0
-                            } else {
-                                right_edge
-                            };
-
-                            if !split_str.is_empty() {
-                                p.text(
-                                    Pos2::new(players_x, cy),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &split_str,
-                                    font_mono(12.0),
-                                    pal.text_muted,
-                                );
-                                p.text(
-                                    Pos2::new(players_x - 66.0, cy),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &total_str,
-                                    font_mono_medium(13.5),
-                                    pal.text_primary,
-                                );
-                            } else {
-                                p.text(
-                                    Pos2::new(players_x, cy),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &total_str,
-                                    font_mono_medium(13.5),
-                                    pal.text_primary,
-                                );
-                            }
-
-                            if resp.double_clicked() {
-                                self.selected_idx = idx;
-                                double_clicked_row = Some(row.clone());
-                            } else if resp.clicked() {
-                                self.selected_idx = idx;
-                            }
-                        }
-                    });
+                        });
                 });
 
                 if let Some(job) = copied_job {
@@ -1118,6 +1346,7 @@ impl JailSpyApp {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_action_panel(
         &mut self,
         ctx: &egui::Context,
@@ -1126,16 +1355,28 @@ impl JailSpyApp {
         selected_row: Option<&Robbery>,
         width: f32,
         pal: Palette,
+        mode: StyleMode,
     ) {
         let s = i18n::strings(snap.lang);
+        let card_r = mode.card_radius();
+        let card_fill = mode.surface_fill(pal, pal.bg_card, 0.70);
+        let card_stroke = if mode.frosted > 0.01 {
+            Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+        } else {
+            Stroke::NONE
+        };
+
+        let inner_w = width - 40.0;
 
         // ---- Card 1: Launch + Auto-Join ----
         Frame::NONE
-            .fill(pal.bg_card)
-            .corner_radius(CornerRadius::same(16))
+            .fill(card_fill)
+            .stroke(card_stroke)
+            .corner_radius(CornerRadius::same(card_r.round() as u8))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.set_width(width - 40.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
 
                 let title = if snap.auto.enabled {
                     snap.auto.marker.as_str()
@@ -1157,7 +1398,9 @@ impl JailSpyApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             Frame::NONE
                                 .fill(pal.warning_soft)
-                                .corner_radius(CornerRadius::same(6))
+                                .corner_radius(CornerRadius::same(
+                                    lerp_f32(6.0, 11.0, mode.m3) as u8,
+                                ))
                                 .inner_margin(Margin::symmetric(8, 3))
                                 .show(ui, |ui| {
                                     ui.label(
@@ -1208,9 +1451,14 @@ impl JailSpyApp {
 
                 if snap.auto.enabled && (snap.auto.running || snap.auto.remaining_secs > 0.0) {
                     ui.add_space(12.0);
-                    let (bar_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 5.0),
+                    let bar_h = lerp_f32(5.0, 7.0, mode.m3);
+                    let (bar_slot, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 7.0),
                         Sense::hover(),
+                    );
+                    let bar_rect = Rect::from_center_size(
+                        bar_slot.center(),
+                        Vec2::new(bar_slot.width(), bar_h),
                     );
                     let (target_ratio, col) = if snap.auto.running {
                         (1.0_f32, pal.positive)
@@ -1264,7 +1512,7 @@ impl JailSpyApp {
                     ui.add_space(10.0);
                     Frame::NONE
                         .fill(pal.danger_soft)
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(lerp_f32(8.0, 14.0, mode.m3) as u8))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1278,7 +1526,7 @@ impl JailSpyApp {
 
                 ui.add_space(18.0);
 
-                // BIG PRIMARY LAUNCH BUTTON
+                // BIG PRIMARY LAUNCH BUTTON (morphs from stadium pill -> squircle on press in M3!)
                 let can_join = selected_row.is_some();
                 if big_action_button(
                     ui,
@@ -1288,8 +1536,9 @@ impl JailSpyApp {
                     if can_join { pal.accent_hover } else { pal.bg_elevated },
                     if can_join { pal.accent_ink } else { pal.text_muted },
                     Color32::TRANSPARENT,
-                    46.0,
+                    48.0,
                     can_join,
+                    mode,
                 )
                 .clicked()
                     && can_join
@@ -1301,7 +1550,7 @@ impl JailSpyApp {
 
                 ui.add_space(8.0);
 
-                // AUTO-JOIN BUTTON RIGHT BELOW LAUNCH
+                // AUTO-JOIN BUTTON RIGHT BELOW LAUNCH (M3 Expressive tonal primaryContainer!)
                 let auto_target = selected_row.map(|r| r.marker.clone()).or_else(|| {
                     if !self.selected_tab.is_empty() {
                         Some(self.selected_tab.clone())
@@ -1319,13 +1568,15 @@ impl JailSpyApp {
                         s.stop_auto,
                     )
                 } else if can_auto {
-                    (
-                        pal.bg_elevated,
+                    let tonal_bg = lerp_color(pal.bg_elevated, pal.primary_container, mode.m3);
+                    let tonal_hov = lerp_color(
                         pal.bg_hover,
-                        pal.text_primary,
-                        pal.border_strong,
-                        s.start_auto,
-                    )
+                        lerp_color(pal.primary_container, pal.accent, 0.16),
+                        mode.m3,
+                    );
+                    let tonal_fg = lerp_color(pal.text_primary, pal.on_primary_container, mode.m3);
+                    let tonal_bd = lerp_color(pal.border_strong, Color32::TRANSPARENT, mode.m3);
+                    (tonal_bg, tonal_hov, tonal_fg, tonal_bd, s.start_auto)
                 } else {
                     (
                         pal.bg_elevated,
@@ -1337,7 +1588,7 @@ impl JailSpyApp {
                 };
 
                 if big_action_button(
-                    ui, "cta_auto", albl, abg, ahov, afg, aborder, 42.0, can_auto,
+                    ui, "cta_auto", albl, abg, ahov, afg, aborder, 44.0, can_auto, mode,
                 )
                 .clicked()
                     && can_auto
@@ -1354,102 +1605,129 @@ impl JailSpyApp {
 
         // ---- Card 2: Pity + Session ----
         Frame::NONE
-            .fill(pal.bg_card)
-            .corner_radius(CornerRadius::same(16))
+            .fill(card_fill)
+            .stroke(card_stroke)
+            .corner_radius(CornerRadius::same(card_r.round() as u8))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.set_width(width - 40.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(s.pity_title)
-                            .font(font_medium(14.0))
-                            .color(pal.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, "pity_sw", snap.pity_enabled, pal).clicked() {
-                            self.engine.set_pity(Some(!snap.pity_enabled), None);
-                        }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(s.pity_title)
+                                .font(font_medium(14.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if toggle_switch(ui, "pity_sw", snap.pity_enabled, pal, mode).clicked()
+                            {
+                                self.engine.set_pity(Some(!snap.pity_enabled), None);
+                            }
+                        });
+                    },
+                );
 
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(s.delay_label)
-                            .font(font_sans(13.0))
-                            .color(pal.text_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::NONE
-                            .fill(pal.bg_canvas)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 0))
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(62.0, 30.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        let edit = ui.add(
-                                            TextEdit::singleline(&mut self.pity_delay_buf)
-                                                .desired_width(44.0)
-                                                .frame(false)
-                                                .horizontal_align(Align::RIGHT)
-                                                .font(font_mono_medium(13.0)),
-                                        );
-                                        ui.label(
-                                            RichText::new(s.sec_short)
-                                                .font(font_mono(12.0))
-                                                .color(pal.text_muted),
-                                        );
-                                        if edit.lost_focus() {
-                                            if let Ok(v) = self.pity_delay_buf.trim().parse::<u32>()
-                                            {
-                                                self.engine.set_pity(None, Some(v as f64));
-                                            } else {
-                                                self.pity_delay_buf =
-                                                    format!("{}", snap.pity_delay as u32);
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(s.delay_label)
+                                .font(font_sans(13.0))
+                                .color(pal.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(72.0, 30.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    Frame::NONE
+                                        .fill(pal.bg_canvas)
+                                        .corner_radius(CornerRadius::same(
+                                            lerp_f32(8.0, 14.0, mode.m3).round() as u8,
+                                        ))
+                                        .inner_margin(Margin::symmetric(10, 0))
+                                        .show(ui, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(52.0, 30.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let edit = ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.pity_delay_buf,
+                                                        )
+                                                        .desired_width(34.0)
+                                                        .frame(false)
+                                                        .horizontal_align(Align::RIGHT)
+                                                        .font(font_mono_medium(13.0)),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(s.sec_short)
+                                                            .font(font_mono(12.0))
+                                                            .color(pal.text_muted),
+                                                    );
+                                                    if edit.lost_focus() {
+                                                        if let Ok(v) = self
+                                                            .pity_delay_buf
+                                                            .trim()
+                                                            .parse::<u32>()
+                                                        {
+                                                            self.engine
+                                                                .set_pity(None, Some(v as f64));
+                                                        } else {
+                                                            self.pity_delay_buf = format!(
+                                                                "{}",
+                                                                snap.pity_delay as u32
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                    },
+                );
 
                 ui.add_space(16.0);
                 paint_hsep(ui, pal.border);
                 ui.add_space(12.0);
 
-                // Fixed LTR inside client status so dot is on the LEFT: ● Закрыт
                 info_row(ui, s.client_label, pal, |ui| {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dr.center(),
-                            4.0,
-                            if snap.client_running {
-                                pal.positive
-                            } else {
-                                pal.text_muted
-                            },
-                        );
-                        ui.label(
-                            RichText::new(if snap.client_running {
-                                s.client_running
-                            } else {
-                                s.client_closed
-                            })
-                            .font(font_medium(13.0))
-                            .color(if snap.client_running {
-                                pal.positive
-                            } else {
-                                pal.text_secondary
-                            }),
-                        );
-                    });
+                    // Inside info_row's right_to_left layout: place text first, dot second
+                    // so visually [● Закрыт] aligns cleanly against the right edge.
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(if snap.client_running {
+                            s.client_running
+                        } else {
+                            s.client_closed
+                        })
+                        .font(font_medium(13.0))
+                        .color(if snap.client_running {
+                            pal.positive
+                        } else {
+                            pal.text_secondary
+                        }),
+                    );
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dr.center(),
+                        4.0,
+                        if snap.client_running {
+                            pal.positive
+                        } else {
+                            pal.text_muted
+                        },
+                    );
                 });
 
                 info_row(ui, s.launches_label, pal, |ui| {
@@ -1486,6 +1764,7 @@ impl JailSpyApp {
                     Color32::TRANSPARENT,
                     34.0,
                     true,
+                    mode,
                 )
                 .clicked()
                 {
@@ -1497,17 +1776,18 @@ impl JailSpyApp {
             });
     }
 
-    fn render_setup_modal(&mut self, ctx: &egui::Context, pal: Palette) {
+    fn render_setup_modal(&mut self, ctx: &egui::Context, pal: Palette, mode: StyleMode) {
         let s = i18n::strings(self.setup_lang);
         let opened = *self.setup_opened_at.get_or_insert_with(Instant::now);
-        let raw_t = (opened.elapsed().as_secs_f32() / 0.18).min(1.0);
+        let raw_t = (opened.elapsed().as_secs_f32() / 0.20).min(1.0);
         if raw_t < 1.0 {
             ctx.request_repaint();
         }
-        let anim = ease_out_cubic(raw_t);
-        let _ = paint_modal_backdrop(ctx, "setup_backdrop", anim);
+        let anim = ease_expressive_spring(raw_t, mode.m3 * 0.45);
+        let _ = paint_modal_backdrop(ctx, "setup_backdrop", raw_t.min(1.0));
 
         let y_off = (1.0 - anim) * 14.0;
+        let modal_r = mode.modal_radius();
         egui::Window::new("setup_modal")
             .order(Order::Foreground)
             .title_bar(false)
@@ -1518,9 +1798,12 @@ impl JailSpyApp {
             .max_width(480.0)
             .frame(
                 Frame::NONE
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border_strong))
-                    .corner_radius(CornerRadius::same(16))
+                    .fill(mode.surface_fill(pal, pal.bg_card, 0.84))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        mode.glass_stroke(pal, pal.border_strong),
+                    ))
+                    .corner_radius(CornerRadius::same(modal_r as u8))
                     .inner_margin(Margin::same(24)),
             )
             .show(ctx, |ui| {
@@ -1539,7 +1822,8 @@ impl JailSpyApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        if let Some(l) = lang_segment(ui, "setup_lang", self.setup_lang, true, pal)
+                        if let Some(l) =
+                            lang_segment(ui, "setup_lang", self.setup_lang, true, pal, mode)
                         {
                             self.setup_lang = l;
                         }
@@ -1550,7 +1834,7 @@ impl JailSpyApp {
 
                 Frame::NONE
                     .fill(pal.bg_canvas)
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(lerp_f32(12.0, 18.0, mode.m3) as u8))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1577,6 +1861,7 @@ impl JailSpyApp {
                     &mut self.setup_token,
                     "muffin_auth_token",
                     pal,
+                    mode,
                 );
                 ui.add_space(6.0);
                 ui.label(
@@ -1604,7 +1889,7 @@ impl JailSpyApp {
                 ui.add_space(18.0);
                 let submit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, "setup_ok", s.setup_save, 38.0, pal).clicked()
+                    if primary_button(ui, "setup_ok", s.setup_save, 38.0, pal, mode).clicked()
                         || submit_enter
                     {
                         match self
@@ -1624,41 +1909,47 @@ impl JailSpyApp {
             });
     }
 
-    fn render_settings_modal(&mut self, ctx: &egui::Context, pal: Palette) {
+    fn render_settings_modal(&mut self, ctx: &egui::Context, pal: Palette, mode: StyleMode) {
         let open_t = ctx.animate_bool_with_time(
             Id::new("settings_modal_anim"),
             self.settings_open,
-            0.18,
+            0.22,
         );
         if open_t <= 0.01 {
             return;
         }
-        let anim = ease_out_cubic(open_t);
+        let anim = spring_for_bool(open_t, self.settings_open, mode.m3 * 0.35);
         let s = i18n::strings(self.settings_lang);
 
-        // Backdrop on Order::Middle; clicking outside smoothly closes Settings!
-        if paint_modal_backdrop(ctx, "settings_backdrop", anim).clicked() {
+        if paint_modal_backdrop(ctx, "settings_backdrop", open_t).clicked() {
             self.settings_open = false;
         }
 
-        // Modal Window on Order::Foreground -> guaranteed crisp & ABOVE backdrop!
         let y_off = (1.0 - anim) * 14.0;
+        let modal_r = mode.modal_radius();
+        let max_modal_h = (ctx.screen_rect().height() - 56.0).max(400.0);
+
         egui::Window::new("settings_modal")
             .order(Order::Foreground)
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_off))
-            .min_width(500.0)
-            .max_width(500.0)
+            .min_width(516.0)
+            .max_width(516.0)
+            .max_height(max_modal_h)
             .frame(
                 Frame::NONE
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border_strong))
-                    .corner_radius(CornerRadius::same(16))
+                    .fill(mode.surface_fill(pal, pal.bg_card, 0.86))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        mode.glass_stroke(pal, pal.border_strong),
+                    ))
+                    .corner_radius(CornerRadius::same(modal_r as u8))
                     .inner_margin(Margin::same(24)),
             )
             .show(ctx, |ui| {
+                // Header
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(s.settings_title)
@@ -1683,145 +1974,311 @@ impl JailSpyApp {
                     });
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
-                // Theme swatch grid (2 x 3) with instant smooth crossfade!
-                ui.label(
-                    RichText::new(s.theme_label)
-                        .font(font_medium(13.5))
-                        .color(pal.text_primary),
-                );
-                ui.add_space(8.0);
-                let swatch_w = (ui.available_width() - 16.0) / 3.0;
-                for row_chunk in ThemeId::ALL.chunks(3) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for &tid in row_chunk {
-                            let selected = self.settings_theme == tid;
-                            if theme_swatch_card(ui, tid, swatch_w, selected, pal).clicked() {
-                                self.settings_theme = tid;
-                                self.engine.set_theme(tid);
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-
-                ui.add_space(8.0);
-                paint_hsep(ui, pal.border);
-                ui.add_space(12.0);
-
-                // Language row (sliding pill!)
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .max_height((max_modal_h - 120.0).max(260.0))
+                    .show(ui, |ui| {
+                        // ---- Theme swatches (2 x 3) ----
                         ui.label(
-                            RichText::new(s.language_label)
+                            RichText::new(s.theme_label)
                                 .font(font_medium(13.5))
                                 .color(pal.text_primary),
                         );
-                        ui.label(
-                            RichText::new(s.language_desc)
-                                .font(font_sans(12.0))
-                                .color(pal.text_muted),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(l) =
-                            lang_segment(ui, "set_lang", self.settings_lang, true, pal)
-                        {
-                            self.settings_lang = l;
+                        ui.add_space(8.0);
+                        let swatch_w = (ui.available_width() - 16.0) / 3.0;
+                        for row_chunk in ThemeId::ALL.chunks(3) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for &tid in row_chunk {
+                                    let selected = self.settings_theme == tid;
+                                    if theme_swatch_card(ui, tid, swatch_w, selected, pal, mode)
+                                        .clicked()
+                                    {
+                                        self.settings_theme = tid;
+                                        self.engine.set_theme(tid);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
                         }
-                    });
-                });
 
-                ui.add_space(12.0);
-                paint_hsep(ui, pal.border);
-                ui.add_space(12.0);
+                        ui.add_space(8.0);
+                        paint_hsep(ui, pal.border);
+                        ui.add_space(12.0);
 
-                // Pity delay row
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(s.pity_delay_label)
-                                .font(font_medium(13.5))
-                                .color(pal.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(s.pity_delay_desc)
-                                .font(font_sans(12.0))
-                                .color(pal.text_muted),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // ---- Experimental UI section: Material 3 Expressive + Frosted Glass ----
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(s.experimental_label)
+                                    .font(font_medium(13.5))
+                                    .color(pal.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            Frame::NONE
+                                .fill(pal.primary_container)
+                                .corner_radius(CornerRadius::same(
+                                    lerp_f32(5.0, 10.0, mode.m3) as u8,
+                                ))
+                                .inner_margin(Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Beta")
+                                            .font(font_mono(10.5))
+                                            .color(pal.on_primary_container),
+                                    );
+                                });
+                        });
+
+                        ui.add_space(8.0);
+
                         Frame::NONE
                             .fill(pal.bg_canvas)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 0))
+                            .corner_radius(CornerRadius::same(
+                                lerp_f32(12.0, 20.0, mode.m3) as u8,
+                            ))
+                            .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(68.0, 34.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            TextEdit::singleline(&mut self.settings_delay_buf)
-                                                .desired_width(48.0)
-                                                .frame(false)
-                                                .horizontal_align(Align::RIGHT)
-                                                .font(font_mono_medium(13.0)),
+                                ui.set_width(ui.available_width());
+
+                                // Switch 1: Material 3 Expressive
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(ui.available_width() - 56.0);
+                                        ui.label(
+                                            RichText::new(s.m3_expressive_label)
+                                                .font(font_medium(13.5))
+                                                .color(pal.text_primary),
                                         );
                                         ui.label(
-                                            RichText::new(s.sec_short)
-                                                .font(font_mono(12.0))
+                                            RichText::new(s.m3_expressive_desc)
+                                                .font(font_sans(12.0))
                                                 .color(pal.text_muted),
                                         );
-                                    },
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if toggle_switch(
+                                            ui,
+                                            "exp_m3_sw",
+                                            self.settings_m3,
+                                            pal,
+                                            mode,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.settings_m3 = !self.settings_m3;
+                                            self.engine.set_ui_experiments(
+                                                self.settings_m3,
+                                                self.settings_frosted,
+                                            );
+                                        }
+                                    });
+                                });
+
+                                // Switch 2: Frosted Glass — smooth clipped accordion slide under M3 Expressive
+                                let reveal_raw = ctx.animate_bool_with_time(
+                                    Id::new("frosted_sub_reveal"),
+                                    self.settings_m3,
+                                    0.24,
+                                );
+                                let reveal_t = ease_in_out_cubic(reveal_raw);
+                                if reveal_t > 0.005 {
+                                    let full_h = 74.0_f32;
+                                    let cur_h = full_h * reveal_t;
+                                    let avail_w = ui.available_width();
+                                    let (sub_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(avail_w, cur_h),
+                                        Sense::hover(),
+                                    );
+                                    let slide_y = (1.0 - reveal_t) * -10.0;
+                                    let content_rect = Rect::from_min_size(
+                                        Pos2::new(sub_rect.left(), sub_rect.top() + slide_y),
+                                        Vec2::new(avail_w, full_h),
+                                    );
+                                    let fade = |c: Color32| {
+                                        let a = (c.a() as f32 * reveal_t).round() as u8;
+                                        let [r, g, b, _] = c.to_srgba_unmultiplied();
+                                        Color32::from_rgba_unmultiplied(r, g, b, a)
+                                    };
+                                    let mut child_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(content_rect)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    child_ui.set_clip_rect(sub_rect.intersect(ui.clip_rect()));
+                                    child_ui.add_space(10.0);
+                                    paint_hsep(&mut child_ui, fade(pal.border));
+                                    child_ui.add_space(10.0);
+
+                                    child_ui.horizontal(|ui| {
+                                        let (bar_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(3.0, 32.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(bar_r, 1.5, fade(pal.accent));
+                                        ui.add_space(6.0);
+
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(ui.available_width() - 62.0);
+                                            ui.label(
+                                                RichText::new(s.frosted_glass_label)
+                                                    .font(font_medium(13.5))
+                                                    .color(fade(pal.text_primary)),
+                                            );
+                                            ui.label(
+                                                RichText::new(s.frosted_glass_desc)
+                                                    .font(font_sans(12.0))
+                                                    .color(fade(pal.text_muted)),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if toggle_switch(
+                                                ui,
+                                                "exp_frost_sw",
+                                                self.settings_frosted,
+                                                pal,
+                                                mode,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.settings_frosted = !self.settings_frosted;
+                                                self.engine.set_ui_experiments(
+                                                    self.settings_m3,
+                                                    self.settings_frosted,
+                                                );
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        paint_hsep(ui, pal.border);
+                        ui.add_space(12.0);
+
+                        // Language row
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(s.language_label)
+                                        .font(font_medium(13.5))
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(s.language_desc)
+                                        .font(font_sans(12.0))
+                                        .color(pal.text_muted),
                                 );
                             });
-                    });
-                });
-
-                ui.add_space(12.0);
-                paint_hsep(ui, pal.border);
-                ui.add_space(12.0);
-
-                ui.label(
-                    RichText::new(s.replace_token_label)
-                        .font(font_medium(13.5))
-                        .color(pal.text_primary),
-                );
-                ui.add_space(6.0);
-                centered_password_input(
-                    ui,
-                    &mut self.settings_token,
-                    s.replace_token_placeholder,
-                    pal,
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(s.token_keep_hint)
-                        .font(font_sans(12.0))
-                        .color(pal.text_muted),
-                );
-
-                if !self.settings_error.is_empty() {
-                    ui.add_space(10.0);
-                    Frame::NONE
-                        .fill(pal.danger_soft)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(&self.settings_error)
-                                    .font(font_sans(12.0))
-                                    .color(pal.danger_text),
-                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(l) = lang_segment(
+                                    ui,
+                                    "set_lang",
+                                    self.settings_lang,
+                                    true,
+                                    pal,
+                                    mode,
+                                ) {
+                                    self.settings_lang = l;
+                                }
+                            });
                         });
-                }
 
-                ui.add_space(20.0);
+                        ui.add_space(12.0);
+                        paint_hsep(ui, pal.border);
+                        ui.add_space(12.0);
+
+                        // Pity delay row
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(s.pity_delay_label)
+                                        .font(font_medium(13.5))
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(s.pity_delay_desc)
+                                        .font(font_sans(12.0))
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Frame::NONE
+                                    .fill(pal.bg_canvas)
+                                    .corner_radius(CornerRadius::same(
+                                        lerp_f32(8.0, 14.0, mode.m3) as u8,
+                                    ))
+                                    .inner_margin(Margin::symmetric(10, 0))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(68.0, 34.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut self.settings_delay_buf,
+                                                    )
+                                                    .desired_width(48.0)
+                                                    .frame(false)
+                                                    .horizontal_align(Align::RIGHT)
+                                                    .font(font_mono_medium(13.0)),
+                                                );
+                                                ui.label(
+                                                    RichText::new(s.sec_short)
+                                                        .font(font_mono(12.0))
+                                                        .color(pal.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        paint_hsep(ui, pal.border);
+                        ui.add_space(12.0);
+
+                        ui.label(
+                            RichText::new(s.replace_token_label)
+                                .font(font_medium(13.5))
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        centered_password_input(
+                            ui,
+                            &mut self.settings_token,
+                            s.replace_token_placeholder,
+                            pal,
+                            mode,
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(s.token_keep_hint)
+                                .font(font_sans(12.0))
+                                .color(pal.text_muted),
+                        );
+
+                        if !self.settings_error.is_empty() {
+                            ui.add_space(10.0);
+                            Frame::NONE
+                                .fill(pal.danger_soft)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&self.settings_error)
+                                            .font(font_sans(12.0))
+                                            .color(pal.danger_text),
+                                    );
+                                });
+                        }
+                    });
+
+                ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, "set_save", s.save_changes, 38.0, pal).clicked() {
+                    if primary_button(ui, "set_save", s.save_changes, 38.0, pal, mode).clicked() {
                         let delay = self
                             .settings_delay_buf
                             .trim()
@@ -1830,6 +2287,8 @@ impl JailSpyApp {
                         match self.engine.save_settings(
                             self.settings_lang,
                             self.settings_theme,
+                            self.settings_m3,
+                            self.settings_frosted,
                             delay,
                             &self.settings_token,
                         ) {
@@ -1840,14 +2299,20 @@ impl JailSpyApp {
                             Err(e) => self.settings_error = e,
                         }
                     }
-                    if secondary_button(ui, "set_cancel", s.cancel, 38.0, pal).clicked() {
+                    if secondary_button(ui, "set_cancel", s.cancel, 38.0, pal, mode).clicked() {
                         self.settings_open = false;
                     }
                 });
             });
     }
 
-    fn render_toast(&mut self, ctx: &egui::Context, pal: Palette, window_focused: bool) {
+    fn render_toast(
+        &mut self,
+        ctx: &egui::Context,
+        pal: Palette,
+        mode: StyleMode,
+        window_focused: bool,
+    ) {
         let Some(toast) = &self.active_toast else {
             return;
         };
@@ -1856,8 +2321,9 @@ impl JailSpyApp {
             self.active_toast = None;
             return;
         }
-        let enter = ease_out_cubic(
-            (now.duration_since(toast.created_at).as_secs_f32() / 0.2).min(1.0),
+        let enter = ease_expressive_spring(
+            (now.duration_since(toast.created_at).as_secs_f32() / 0.22).min(1.0),
+            mode.m3 * 0.4,
         );
         let remain = toast.expires_at.saturating_duration_since(now).as_secs_f32();
         let exit = if remain < 0.25 {
@@ -1865,18 +2331,19 @@ impl JailSpyApp {
         } else {
             1.0
         };
-        let alpha = (enter * exit).clamp(0.0, 1.0);
+        let alpha = (enter.min(1.0) * exit).clamp(0.0, 1.0);
         let y_slide = (1.0 - enter) * 14.0;
 
         let border = match toast.kind {
             ToastKind::Success => pal.accent_border,
             ToastKind::Error => pal.danger_border,
-            ToastKind::Info => pal.border_strong,
+            ToastKind::Info => mode.glass_stroke(pal, pal.border_strong),
         };
         let fg = match toast.kind {
             ToastKind::Error => pal.danger_text,
             _ => pal.text_primary,
         };
+        let base_bg = mode.surface_fill(pal, pal.bg_elevated, 0.82);
         let with_alpha = |c: Color32| {
             Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha) as u8)
         };
@@ -1886,9 +2353,9 @@ impl JailSpyApp {
             .order(Order::Tooltip)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(with_alpha(pal.bg_elevated))
+                    .fill(with_alpha(base_bg))
                     .stroke(Stroke::new(1.0_f32, with_alpha(border)))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(lerp_f32(10.0, 18.0, mode.m3) as u8))
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.label(
@@ -1920,6 +2387,18 @@ impl eframe::App for JailSpyApp {
         });
 
         let pal = self.update_theme_transition(ctx, snap.theme, window_visible);
+        let mode = self.update_style_mode_transition(
+            ctx,
+            snap.m3_expressive,
+            snap.m3_expressive && snap.frosted_glass,
+            window_visible,
+        );
+
+        // Paint luminous ambient tonal backdrop directly into LayerId::background()
+        // BEFORE TopBottomPanel & CentralPanel append to the same layer so it ALWAYS stays behind UI.
+        if mode.frosted > 0.005 {
+            paint_frosted_backdrop(ctx, pal, mode.frosted);
+        }
 
         if let Some(t) = &snap.toast {
             if t.id > self.seen_toast_id {
@@ -1942,21 +2421,108 @@ impl eframe::App for JailSpyApp {
         }
 
         self.handle_shortcuts(ctx, &snap, &visible);
-        self.render_header(ctx, &snap, pal, window_focused);
-        self.render_body(ctx, &snap, &visible, pal, window_focused);
+        self.render_header(ctx, &snap, pal, mode, window_focused);
+        self.render_body(ctx, &snap, &visible, pal, mode, window_focused);
 
         if snap.setup_required || self.force_setup {
-            self.render_setup_modal(ctx, pal);
+            self.render_setup_modal(ctx, pal, mode);
         } else {
-            self.render_settings_modal(ctx, pal);
+            self.render_settings_modal(ctx, pal, mode);
         }
 
-        self.render_toast(ctx, pal, window_focused);
+        self.render_toast(ctx, pal, mode, window_focused);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.engine.stop();
     }
+}
+
+// ================================================== Frosted Glass & Graphics
+
+/// Paints a deep, dark GPU-interpolated ambient tonal backdrop into `LayerId::background()`
+/// before panels render so it is guaranteed to sit behind all panels, cards, and modals.
+fn paint_frosted_backdrop(ctx: &egui::Context, pal: Palette, intensity: f32) {
+    let rect = ctx.screen_rect();
+    let p = ctx.layer_painter(egui::LayerId::background());
+
+    // Deepened dark base canvas so Frosted Glass stays rich and low-glare
+    let deep_base = Color32::from_rgb(
+        (pal.bg_canvas.r() as f32 * 0.62).round() as u8,
+        (pal.bg_canvas.g() as f32 * 0.62).round() as u8,
+        (pal.bg_canvas.b() as f32 * 0.62).round() as u8,
+    );
+    let canvas = lerp_color(pal.bg_canvas, deep_base, intensity);
+    p.rect_filled(rect, 0.0, canvas);
+
+    // Subtle vertical tonal gradient wash (top primary tint -> dark canvas)
+    let top_a = (36.0 * intensity).round() as u8;
+    let mid_y = rect.top() + rect.height() * 0.38;
+    let top_col = Color32::from_rgba_unmultiplied(
+        pal.ambient_top.r(),
+        pal.ambient_top.g(),
+        pal.ambient_top.b(),
+        top_a,
+    );
+    let clear = Color32::from_rgba_unmultiplied(
+        pal.ambient_top.r(),
+        pal.ambient_top.g(),
+        pal.ambient_top.b(),
+        0,
+    );
+    let mut grad = Mesh::default();
+    let v0 = grad.vertices.len() as u32;
+    grad.colored_vertex(Pos2::new(rect.left(), rect.top()), top_col);
+    grad.colored_vertex(Pos2::new(rect.right(), rect.top()), top_col);
+    grad.colored_vertex(Pos2::new(rect.right(), mid_y), clear);
+    grad.colored_vertex(Pos2::new(rect.left(), mid_y), clear);
+    grad.add_triangle(v0, v0 + 1, v0 + 2);
+    grad.add_triangle(v0, v0 + 2, v0 + 3);
+    p.add(egui::Shape::mesh(grad));
+
+    // Two restrained atmospheric washes for quiet glass depth without washing out darkness
+    paint_radial_wash(
+        &p,
+        Pos2::new(rect.left() + rect.width() * 0.16, rect.top() + rect.height() * 0.12),
+        rect.width() * 0.40,
+        pal.ambient_top,
+        (30.0 * intensity).round() as u8,
+    );
+    paint_radial_wash(
+        &p,
+        Pos2::new(rect.left() + rect.width() * 0.86, rect.top() + rect.height() * 0.84),
+        rect.width() * 0.42,
+        pal.ambient_secondary,
+        (26.0 * intensity).round() as u8,
+    );
+}
+
+fn paint_radial_wash(
+    p: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+    center_alpha: u8,
+) {
+    if center_alpha == 0 || radius <= 1.0 {
+        return;
+    }
+    let segs = 32usize;
+    let mut mesh = Mesh::default();
+    let c_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), center_alpha);
+    let edge_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    mesh.colored_vertex(center, c_col);
+    for i in 0..=segs {
+        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        mesh.colored_vertex(
+            Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius),
+            edge_col,
+        );
+    }
+    for i in 1..=segs as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    p.add(egui::Shape::mesh(mesh));
 }
 
 // =========================================================== Clean UI widgets
@@ -2081,17 +2647,19 @@ fn paint_copy_icon(p: &egui::Painter, c: Pos2, col: Color32, bg: Color32) {
 }
 
 fn paint_progress_bar(p: &egui::Painter, rect: Rect, ratio: f32, fill: Color32, track: Color32) {
-    p.rect_filled(rect, 3.0, track);
+    let r = rect.height() * 0.5;
+    p.rect_filled(rect, r, track);
     if ratio > 0.0 {
-        let w = (rect.width() * ratio.clamp(0.0, 1.0)).max(4.0);
+        let w = (rect.width() * ratio.clamp(0.0, 1.0)).max(rect.height());
         p.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(w, rect.height())),
-            3.0,
+            r,
             fill,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn status_pill_34(
     ui: &mut egui::Ui,
     dot_col: Color32,
@@ -2100,50 +2668,60 @@ fn status_pill_34(
     pulse_live: bool,
     pulse_phase: f32,
     pal: Palette,
+    mode: StyleMode,
 ) {
-    Frame::NONE
-        .fill(pal.bg_card)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 0))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(0.0, 34.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    if pulse_live && pulse_phase < 0.65 {
-                        let p = ease_out_cubic(pulse_phase / 0.65);
-                        let ring_r = 4.0 + p * 5.0;
-                        let ring_a = ((1.0 - p) * 110.0).round() as u8;
-                        ui.painter().circle_stroke(
-                            dr.center(),
-                            ring_r,
-                            Stroke::new(
-                                1.2_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    dot_col.r(),
-                                    dot_col.g(),
-                                    dot_col.b(),
-                                    ring_a,
-                                ),
-                            ),
-                        );
-                    }
-                    ui.painter().circle_filled(dr.center(), 4.0, dot_col);
-                    ui.label(
-                        RichText::new(label)
-                            .font(font_medium(12.5))
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(count.to_string())
-                            .font(font_mono(12.0))
-                            .color(pal.text_muted),
-                    );
-                },
-            );
-        });
+    let galley_lbl = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_medium(12.5), pal.text_primary);
+    let galley_cnt = ui
+        .painter()
+        .layout_no_wrap(count.to_string(), font_mono(12.0), pal.text_muted);
+
+    let pad_x = 12.0_f32;
+    let dot_d = 10.0_f32;
+    let gap = 7.0_f32;
+    let total_w = pad_x + dot_d + gap + galley_lbl.size().x + gap + galley_cnt.size().x + pad_x;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 34.0), Sense::hover());
+    let r = lerp_f32(8.0, 17.0, mode.m3);
+    let fill = mode.surface_fill(pal, pal.bg_card, 0.68);
+    let stroke = if mode.frosted > 0.01 {
+        Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+    } else {
+        Stroke::NONE
+    };
+    let p = ui.painter();
+    p.rect(rect, r, fill, stroke, StrokeKind::Inside);
+
+    let cy = rect.center().y;
+    let dot_center = Pos2::new(rect.left() + pad_x + dot_d * 0.5, cy);
+    if pulse_live && pulse_phase < 0.65 {
+        let pr = ease_out_cubic(pulse_phase / 0.65);
+        let ring_r = 4.0 + pr * 5.0;
+        let ring_a = ((1.0 - pr) * 110.0).round() as u8;
+        p.circle_stroke(
+            dot_center,
+            ring_r,
+            Stroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), ring_a),
+            ),
+        );
+    }
+    p.circle_filled(dot_center, 4.0, dot_col);
+
+    let lbl_x = rect.left() + pad_x + dot_d + gap;
+    p.galley(
+        Pos2::new(lbl_x, cy - galley_lbl.size().y * 0.5),
+        galley_lbl.clone(),
+        Color32::WHITE,
+    );
+    let cnt_x = lbl_x + galley_lbl.size().x + gap;
+    p.galley(
+        Pos2::new(cnt_x, cy - galley_cnt.size().y * 0.5),
+        galley_cnt,
+        Color32::WHITE,
+    );
 }
 
 fn header_icon_btn(
@@ -2151,6 +2729,7 @@ fn header_icon_btn(
     id_key: &str,
     tooltip: &str,
     pal: Palette,
+    mode: StyleMode,
     draw: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
@@ -2158,27 +2737,44 @@ fn header_icon_btn(
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_key), resp.hovered(), 0.13);
-    let draw_rect = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.0)
-    } else {
-        rect
-    };
-    let bg = lerp_color(pal.bg_card, pal.bg_elevated, hov_t);
+    let pressed = resp.is_pointer_button_down_on();
+    let draw_rect = if pressed { rect.shrink(1.0) } else { rect };
+    let base_bg = mode.surface_fill(pal, pal.bg_card, 0.68);
+    let bg = lerp_color(base_bg, pal.bg_elevated, hov_t);
     let fg = lerp_color(pal.text_secondary, pal.text_primary, hov_t);
-    ui.painter().rect_filled(draw_rect, 8.0, bg);
+    let r = mode.cta_radius(34.0, pressed);
+    let stroke = if mode.frosted > 0.01 {
+        Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(draw_rect, r, bg, stroke, StrokeKind::Inside);
     draw(ui.painter(), draw_rect, fg);
     resp.on_hover_text(tooltip)
 }
 
-fn header_theme_btn(ui: &mut egui::Ui, current: ThemeId, pal: Palette) -> egui::Response {
+fn header_theme_btn(
+    ui: &mut egui::Ui,
+    current: ThemeId,
+    pal: Palette,
+    mode: StyleMode,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(Id::new("hdr_theme_btn"), resp.hovered(), 0.14);
-    let bg = lerp_color(pal.bg_card, pal.bg_elevated, hov_t);
+    let base_bg = mode.surface_fill(pal, pal.bg_card, 0.68);
+    let bg = lerp_color(base_bg, pal.bg_elevated, hov_t);
+    let r = mode.cta_radius(34.0, resp.is_pointer_button_down_on());
+    let stroke = if mode.frosted > 0.01 {
+        Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+    } else {
+        Stroke::NONE
+    };
     let p = ui.painter();
-    p.rect_filled(rect, 8.0, bg);
+    p.rect(rect, r, bg, stroke, StrokeKind::Inside);
     p.circle_stroke(
         rect.center(),
         6.5 + hov_t * 0.6,
@@ -2195,15 +2791,17 @@ fn server_tab(
     active: bool,
     auto_locked: bool,
     pal: Palette,
+    mode: StyleMode,
 ) -> (Rect, egui::Response) {
     let id = ui.id().with(("tab", label));
+    let active_lbl_col = lerp_color(pal.text_primary, pal.on_primary_container, mode.m3);
     let galley_lbl = ui.painter().layout_no_wrap(
         label.to_string(),
         font_medium(13.0),
         if auto_locked {
             pal.warning
         } else if active {
-            pal.text_primary
+            active_lbl_col
         } else {
             pal.text_secondary
         },
@@ -2212,7 +2810,7 @@ fn server_tab(
         count.to_string(),
         font_mono(11.5),
         if active {
-            pal.text_secondary
+            lerp_color(pal.text_secondary, pal.on_primary_container, mode.m3 * 0.6)
         } else {
             pal.text_muted
         },
@@ -2224,13 +2822,17 @@ fn server_tab(
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(id, resp.hovered() && !active, 0.13);
+    let active_bg = lerp_color(pal.bg_card, pal.primary_container, mode.m3);
     let fill = if active {
-        pal.bg_card
+        active_bg
     } else {
-        lerp_color(pal.bg_canvas, pal.bg_card, hov_t)
+        lerp_color(Color32::TRANSPARENT, pal.bg_elevated, hov_t)
     };
+    let r = lerp_f32(9.0, 17.0, mode.m3);
     let p = ui.painter();
-    p.rect_filled(rect, 9.0, fill);
+    if fill.a() > 0 {
+        p.rect_filled(rect, r, fill);
+    }
     let lbl_y = rect.center().y - galley_lbl.size().y * 0.5;
     let cnt_y = rect.center().y - galley_cnt.size().y * 0.5;
     p.galley(Pos2::new(rect.left() + 12.0, lbl_y), galley_lbl, Color32::WHITE);
@@ -2248,6 +2850,7 @@ fn filter_pill_34(
     label: &str,
     active: bool,
     pal: Palette,
+    mode: StyleMode,
 ) -> egui::Response {
     let galley = ui
         .painter()
@@ -2263,16 +2866,16 @@ fn filter_pill_34(
         .ctx()
         .animate_bool_with_time(Id::new((id_key, "hov")), resp.hovered() && !active, 0.12);
     let inactive_bg = lerp_color(pal.bg_elevated, pal.bg_hover, hov_t);
-    let bg = lerp_color(inactive_bg, pal.accent_soft, act_t);
-    let fg = lerp_color(pal.text_secondary, pal.accent, act_t);
-    let draw_rect = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.0)
-    } else {
-        rect
-    };
+    let target_active_bg = lerp_color(pal.accent_soft, pal.primary_container, mode.m3);
+    let target_active_fg = lerp_color(pal.accent, pal.on_primary_container, mode.m3);
+    let bg = lerp_color(inactive_bg, target_active_bg, act_t);
+    let fg = lerp_color(pal.text_secondary, target_active_fg, act_t);
+    let pressed = resp.is_pointer_button_down_on();
+    let draw_rect = if pressed { rect.shrink(1.0) } else { rect };
+    let r = mode.cta_radius(34.0, pressed);
 
     let p = ui.painter();
-    p.rect_filled(draw_rect, 10.0, bg);
+    p.rect_filled(draw_rect, r, bg);
     p.text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2294,6 +2897,7 @@ fn big_action_button(
     border: Color32,
     height: f32,
     enabled: bool,
+    mode: StyleMode,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), height),
@@ -2307,19 +2911,17 @@ fn big_action_button(
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_key), enabled && resp.hovered(), 0.13);
+    let pressed = enabled && resp.is_pointer_button_down_on();
     let fill = lerp_color(bg, hover_bg, hov_t);
-    let draw_rect = if enabled && resp.is_pointer_button_down_on() {
-        rect.shrink(1.2)
-    } else {
-        rect
-    };
+    let draw_rect = if pressed { rect.shrink(1.3) } else { rect };
+    let radius = mode.cta_radius(height, pressed);
     let p = ui.painter();
     let stroke = if border == Color32::TRANSPARENT {
         Stroke::NONE
     } else {
         Stroke::new(1.0_f32, border)
     };
-    p.rect(draw_rect, 11.0, fill, stroke, StrokeKind::Inside);
+    p.rect(draw_rect, radius, fill, stroke, StrokeKind::Inside);
     p.text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2330,16 +2932,36 @@ fn big_action_button(
     resp
 }
 
-fn toggle_switch(ui: &mut egui::Ui, id_key: &str, checked: bool, pal: Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
+fn toggle_switch(
+    ui: &mut egui::Ui,
+    id_key: &str,
+    checked: bool,
+    pal: Palette,
+    mode: StyleMode,
+) -> egui::Response {
+    // Fixed outer allocation prevents row jitter while M3 morphs the visual track size
+    let (slot, resp) = ui.allocate_exact_size(Vec2::new(46.0, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let t = ease_out_cubic(ui.ctx().animate_bool_with_time(Id::new(id_key), checked, 0.16));
-    let bg = lerp_color(pal.bg_elevated, pal.accent, t);
-    let thumb_col = lerp_color(pal.text_secondary, pal.accent_ink, t);
-    let tx = (rect.left() + 11.0) + (rect.width() - 22.0) * t;
+    let w = lerp_f32(40.0, 46.0, mode.m3);
+    let h = lerp_f32(22.0, 26.0, mode.m3);
+    let rect = Rect::from_center_size(slot.center(), Vec2::new(w, h));
+    let raw = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_key), checked, 0.20);
+    let t = spring_for_bool(raw, checked, mode.m3 * 0.28);
+    let bg = lerp_color(pal.bg_elevated, pal.accent, raw);
+    let thumb_col = lerp_color(pal.text_secondary, pal.accent_ink, raw);
+    let base_r = h * 0.5 - 3.5;
+    let thumb_r = lerp_f32(
+        base_r * 0.80,
+        base_r * 1.04,
+        raw * mode.m3 + (1.0 - mode.m3) * 0.72,
+    );
+    let travel = (rect.width() - h).max(1.0);
+    let tx = (rect.left() + h * 0.5) + travel * t;
     let p = ui.painter();
-    p.rect_filled(rect, 11.0, bg);
-    p.circle_filled(Pos2::new(tx, rect.center().y), 7.5, thumb_col);
+    p.rect_filled(rect, h * 0.5, bg);
+    p.circle_filled(Pos2::new(tx, rect.center().y), thumb_r, thumb_col);
     resp
 }
 
@@ -2369,42 +2991,55 @@ fn lang_segment(
     current: Lang,
     long_labels: bool,
     pal: Palette,
+    mode: StyleMode,
 ) -> Option<Lang> {
     let mut picked = None;
     let item_w = if long_labels { 74.0 } else { 34.0 };
     let gap = 2.0_f32;
     let inner_w = item_w * 2.0 + gap;
 
-    let slide_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+    let raw = ui.ctx().animate_bool_with_time(
         Id::new((id_key, "slide")),
         current == Lang::En,
-        0.16,
-    ));
+        0.20,
+    );
+    let slide_t = spring_for_bool(raw, current == Lang::En, mode.m3 * 0.28).clamp(-0.04, 1.04);
+    let outer_r = lerp_f32(8.0, 17.0, mode.m3) as u8;
+    let inner_r = lerp_f32(6.0, 14.0, mode.m3);
 
     Frame::NONE
-        .fill(pal.bg_card)
-        .corner_radius(CornerRadius::same(8))
+        .fill(mode.surface_fill(pal, pal.bg_card, 0.68))
+        .stroke(if mode.frosted > 0.01 {
+            Stroke::new(1.0_f32, mode.glass_stroke(pal, Color32::TRANSPARENT))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(CornerRadius::same(outer_r))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
 
-            // Smoothly sliding pill highlight behind the active language
             let pill_x = outer_rect.left() + slide_t * (item_w + gap);
             let pill_rect =
                 Rect::from_min_size(Pos2::new(pill_x, outer_rect.top()), Vec2::new(item_w, 28.0));
-            ui.painter().rect_filled(pill_rect, 6.0, pal.bg_elevated);
+            let pill_bg = lerp_color(pal.bg_elevated, pal.primary_container, mode.m3);
+            ui.painter().rect_filled(pill_rect, inner_r, pill_bg);
 
             let items = [(Lang::Ru, "RU", "Русский"), (Lang::En, "EN", "English")];
             for (idx, (lang, short, long)) in items.iter().enumerate() {
                 let r = Rect::from_min_size(
-                    Pos2::new(outer_rect.left() + (idx as f32) * (item_w + gap), outer_rect.top()),
+                    Pos2::new(
+                        outer_rect.left() + (idx as f32) * (item_w + gap),
+                        outer_rect.top(),
+                    ),
                     Vec2::new(item_w, 28.0),
                 );
                 let resp = ui
                     .interact(r, Id::new((id_key, idx)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                let active_mix = if idx == 0 { 1.0 - slide_t } else { slide_t };
-                let fg = lerp_color(pal.text_muted, pal.text_primary, active_mix);
+                let active_mix = if idx == 0 { 1.0 - raw } else { raw };
+                let active_fg = lerp_color(pal.text_primary, pal.on_primary_container, mode.m3);
+                let fg = lerp_color(pal.text_muted, active_fg, active_mix);
                 let text = if long_labels { *long } else { *short };
                 ui.painter().text(
                     r.center(),
@@ -2427,9 +3062,10 @@ fn theme_swatch_card(
     width: f32,
     selected: bool,
     current_pal: Palette,
+    mode: StyleMode,
 ) -> egui::Response {
     let tp = tid.palette();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hov_t = ui
         .ctx()
@@ -2453,11 +3089,12 @@ fn theme_swatch_card(
     } else {
         rect
     };
+    let r = lerp_f32(10.0, 16.0, mode.m3);
 
     let p = ui.painter();
     p.rect(
         draw_rect,
-        10.0,
+        r,
         bg,
         Stroke::new(1.0_f32 + sel_t * 0.6, border),
         StrokeKind::Inside,
@@ -2480,7 +3117,11 @@ fn theme_swatch_card(
         egui::Align2::LEFT_CENTER,
         tid.label(),
         font_medium(12.5),
-        lerp_color(current_pal.text_secondary, current_pal.text_primary, sel_t.max(hov_t)),
+        lerp_color(
+            current_pal.text_secondary,
+            current_pal.text_primary,
+            sel_t.max(hov_t),
+        ),
     );
     resp
 }
@@ -2490,12 +3131,13 @@ fn centered_password_input(
     buf: &mut String,
     hint: &str,
     pal: Palette,
+    mode: StyleMode,
 ) -> egui::Response {
     let mut inner_resp = None;
     Frame::NONE
         .fill(pal.bg_canvas)
         .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(lerp_f32(10.0, 16.0, mode.m3) as u8))
         .inner_margin(Margin::symmetric(12, 0))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
@@ -2523,6 +3165,7 @@ fn primary_button(
     label: &str,
     height: f32,
     pal: Palette,
+    mode: StyleMode,
 ) -> egui::Response {
     let galley = ui
         .painter()
@@ -2533,13 +3176,11 @@ fn primary_button(
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_key), resp.hovered(), 0.13);
+    let pressed = resp.is_pointer_button_down_on();
     let fill = lerp_color(pal.accent, pal.accent_hover, hov_t);
-    let draw_rect = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.0)
-    } else {
-        rect
-    };
-    ui.painter().rect_filled(draw_rect, 10.0, fill);
+    let draw_rect = if pressed { rect.shrink(1.0) } else { rect };
+    let r = mode.cta_radius(height, pressed);
+    ui.painter().rect_filled(draw_rect, r, fill);
     ui.painter().text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2556,6 +3197,7 @@ fn secondary_button(
     label: &str,
     height: f32,
     pal: Palette,
+    mode: StyleMode,
 ) -> egui::Response {
     let galley = ui
         .painter()
@@ -2566,13 +3208,11 @@ fn secondary_button(
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_key), resp.hovered(), 0.13);
+    let pressed = resp.is_pointer_button_down_on();
     let fill = lerp_color(pal.bg_elevated, pal.bg_hover, hov_t);
-    let draw_rect = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.0)
-    } else {
-        rect
-    };
-    ui.painter().rect_filled(draw_rect, 10.0, fill);
+    let draw_rect = if pressed { rect.shrink(1.0) } else { rect };
+    let r = mode.cta_radius(height, pressed);
+    ui.painter().rect_filled(draw_rect, r, fill);
     ui.painter().text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,

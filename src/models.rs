@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const APP_VERSION: &str = "0.4.1b";
+pub const APP_VERSION: &str = "0.5.3";
 pub const ROBLOX_PLACE_ID: &str = "606849621";
 pub const DEFAULT_PITY_DELAY: f64 = 210.0;
 pub const DEFAULT_MAX_PLAYERS: u32 = 25;
@@ -19,6 +19,10 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub m3_expressive: bool,
+    #[serde(default)]
+    pub frosted_glass: bool,
     #[serde(default)]
     pub pity_cooldown_enabled: bool,
     #[serde(default = "default_pity_delay")]
@@ -43,6 +47,8 @@ impl Default for AppConfig {
             setup_complete: false,
             language: default_lang(),
             theme: default_theme(),
+            m3_expressive: false,
+            frosted_glass: false,
             pity_cooldown_enabled: false,
             pity_delay: DEFAULT_PITY_DELAY,
         }

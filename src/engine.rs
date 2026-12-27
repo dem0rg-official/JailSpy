@@ -34,6 +34,8 @@ pub struct UiSnapshot {
     pub setup_required: bool,
     pub lang: Lang,
     pub theme: ThemeId,
+    pub m3_expressive: bool,
+    pub frosted_glass: bool,
     pub connected: bool,
     pub refreshing: bool,
     pub last_error: Option<String>,
@@ -142,6 +144,8 @@ impl SharedState {
             setup_required: !self.setup_complete || self.token.is_empty(),
             lang,
             theme: ThemeId::from_code(&self.config.theme),
+            m3_expressive: self.config.m3_expressive,
+            frosted_glass: self.config.frosted_glass,
             connected: self.connected,
             refreshing: self.refreshing,
             last_error: self
@@ -298,6 +302,17 @@ impl JailSpyEngine {
         }
     }
 
+    pub fn set_ui_experiments(&self, m3_expressive: bool, frosted_glass: bool) {
+        if let Ok(mut s) = self.inner.lock() {
+            s.config.m3_expressive = m3_expressive;
+            s.config.frosted_glass = frosted_glass;
+            let cfg = s.config.clone();
+            let path = s.config_path.clone();
+            let _ = platform::save_config(&cfg, &path);
+            s.request_repaint();
+        }
+    }
+
     pub fn set_pity(&self, enabled: Option<bool>, delay: Option<f64>) {
         if let Ok(mut s) = self.inner.lock() {
             if let Some(en) = enabled {
@@ -313,7 +328,15 @@ impl JailSpyEngine {
         }
     }
 
-    pub fn save_settings(&self, lang: Lang, theme: ThemeId, delay: f64, new_token: &str) -> Result<(), String> {
+    pub fn save_settings(
+        &self,
+        lang: Lang,
+        theme: ThemeId,
+        m3_expressive: bool,
+        frosted_glass: bool,
+        delay: f64,
+        new_token: &str,
+    ) -> Result<(), String> {
         let cleaned = new_token.trim().trim_matches(|c| c == '"' || c == '\'');
         let mut token_changed = false;
         {
@@ -329,6 +352,8 @@ impl JailSpyEngine {
             }
             s.config.language = lang.code().to_string();
             s.config.theme = theme.code().to_string();
+            s.config.m3_expressive = m3_expressive;
+            s.config.frosted_glass = frosted_glass;
             s.config.pity_delay = delay.clamp(0.0, 3600.0);
             s.config.setup_complete = true;
             s.setup_complete = true;

@@ -1,6 +1,6 @@
 [package]
 name = "jailspy"
-version = "0.4.1-beta.1"
+version = "0.5.3"
 edition = "2021"
 description = "Native desktop server tracker and auto-joiner for Roblox Jailbreak"
 license = "MIT"

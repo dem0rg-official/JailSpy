@@ -4,7 +4,7 @@
 
 JailSpy is a lightweight, native cross-platform desktop application written in Rust (`eframe` / `egui`, no WebView, ~25 MB RAM) for tracking live Roblox Jailbreak robberies. It polls the live feed from [MuffinHook](https://www.muffinhook.site), displays active servers grouped by robbery tabs, and launches Roblox through Sober on Linux or native Win32 APIs (`roblox://`) on Windows.
 
-Current version: **0.4.1b** (beta). Interface languages: **Russian** and **English**. Built-in color themes: **Monochrome**, **Emerald**, **Catppuccin**, **Tokyo Night**, **Nord**, and **Gruvbox**.
+Current version: **0.5.3**. Interface languages: **Russian** and **English**. 12 built-in color themes (**Monochrome**, **Emerald**, **Catppuccin**, **Tokyo Night**, **Nord**, **Gruvbox**, **Rosé Pine**, **Dracula**, **Everforest**, **Vesper**, **Crimson**, **Oxocarbon**) — plus experimental **Material 3 Expressive** and **Frosted Glass** UI modes.
 
 ## Download & Run
 
@@ -47,6 +47,7 @@ The token and settings are stored locally outside the project folder:
 - **Filters:** text search (`/`), skip full servers (`F`), open robberies only (`O`), and max player cap.
 - **Auto-join with Pity cooldown:** refreshes the server list before every launch, skips the previous server, handles early exits (`< 60s`) without pity delay, and shows a live countdown bar.
 - **Windows tray & window awareness:** tracks visible Roblox windows via Win32 `EnumWindows` with a 6-second exit debounce and cleans up lingering tray processes automatically.
+- **Experimental UI modes (Settings → Experimental):** opt-in **Material 3 Expressive** shapes, tonal containers, and spring motion, with a nested **Frosted Glass** translucent chrome layer inspired by [material-3-frosted](https://github.com/marodriguezd/material-3-frosted).
 - **Keyboard shortcuts (EN & RU layouts):** `↑`/`↓` or `J`/`K` select, `Enter` join, `A` toggle auto-join, `P` toggle pity, `F` skip full, `O` open only, `/` search, `C` clear filter, `R` refresh, `S` settings.
 
 ## Diagnostics & Logs
