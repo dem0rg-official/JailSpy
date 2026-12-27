@@ -4,7 +4,7 @@
 
 JailSpy is a lightweight, native cross-platform desktop application written in Rust (`eframe` / `egui`, no WebView, ~25 MB RAM) for tracking live Roblox Jailbreak robberies. It polls the live feed from [MuffinHook](https://www.muffinhook.site), displays active servers grouped by robbery tabs, and launches Roblox through Sober on Linux or native Win32 APIs (`roblox://`) on Windows.
 
-Current version: **0.4.0b** (beta). Interface languages: **Russian** and **English**. Built-in color themes: **Monochrome**, **Emerald**, **Catppuccin**, **Tokyo Night**, **Nord**, and **Gruvbox**.
+Current version: **0.4.1b** (beta). Interface languages: **Russian** and **English**. Built-in color themes: **Monochrome**, **Emerald**, **Catppuccin**, **Tokyo Night**, **Nord**, and **Gruvbox**.
 
 ## Download & Run
 

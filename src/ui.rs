@@ -890,29 +890,30 @@ impl JailSpyApp {
                     return;
                 }
 
-                // Virtualized server list with smooth hover micro-shift + selection bar
+                // Virtualized server list with exact show_rows height math (zero bottom void)
                 let list_w = ui.available_width();
-                let row_h = 50.0;
+                let row_h = 46.0;
                 let mut double_clicked_row: Option<Robbery> = None;
                 let mut copied_job: Option<String> = None;
                 let showing_single_robbery = !self.selected_tab.is_empty();
 
-                ScrollArea::vertical()
-                    .id_salt("servers_list")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, visible.len(), |ui, row_range| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for idx in row_range {
-                            let row = visible[idx];
-                            let is_selected = idx == self.selected_idx;
-                            let is_auto_current = snap.auto.enabled
-                                && snap.auto.running
-                                && snap.auto.current_job == row.job_id;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ScrollArea::vertical()
+                        .id_salt("servers_list")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, visible.len(), |ui, row_range| {
+                            for idx in row_range {
+                                let row = visible[idx];
+                                let is_selected = idx == self.selected_idx;
+                                let is_auto_current = snap.auto.enabled
+                                    && snap.auto.running
+                                    && snap.auto.current_job == row.job_id;
 
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(list_w - 6.0, row_h - 4.0),
-                                Sense::click(),
-                            );
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(list_w - 6.0, row_h),
+                                    Sense::click(),
+                                );
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                             let hovered = ui.rect_contains_pointer(rect);
 
@@ -1104,6 +1105,7 @@ impl JailSpyApp {
                             }
                         }
                     });
+                });
 
                 if let Some(job) = copied_job {
                     ctx.copy_text(job);

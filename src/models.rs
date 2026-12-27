@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const APP_VERSION: &str = "0.4.0b";
+pub const APP_VERSION: &str = "0.4.1b";
 pub const ROBLOX_PLACE_ID: &str = "606849621";
 pub const DEFAULT_PITY_DELAY: f64 = 210.0;
 pub const DEFAULT_MAX_PLAYERS: u32 = 25;
